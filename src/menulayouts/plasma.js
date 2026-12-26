@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
@@ -236,11 +237,11 @@ export class Layout extends BaseMenuLayout {
         }
     }
 
-    _clearActorsFromBox(box) {
+    _clearActorsFromBox(box, keepActors) {
         this.categoryHeader.setActiveCategory(null);
         if (this.contains(this.categoryHeader))
             this.remove_child(this.categoryHeader);
-        super._clearActorsFromBox(box);
+        super._clearActorsFromBox(box, keepActors);
     }
 
     clearActiveItem() {
@@ -361,32 +362,15 @@ export class Layout extends BaseMenuLayout {
 
     displayCategories() {
         this.activeCategoryType = Constants.CategoryType.CATEGORIES_LIST;
-        this._clearActorsFromBox(this.applicationsBox);
+
+        const categoryMenuItems = [...this.categoryDirectories.values()];
+        this._setCategoryItems(this.applicationsBox, categoryMenuItems);
 
         this.categoryHeader.setActiveCategory(null);
         this._insertCategoryHeader();
 
-        let isActiveMenuItemSet = false;
-        let hasExtraCategory = false;
-        let separatorAdded = false;
-
-        for (const categoryMenuItem of this.categoryDirectories.values()) {
-            const isExtraCategory = categoryMenuItem.isExtraCategory();
-
-            if (!hasExtraCategory) {
-                hasExtraCategory = isExtraCategory;
-            } else if (!isExtraCategory && !separatorAdded) {
-                this.applicationsBox.add_child(new MW.ArcMenuSeparator(this, Constants.SeparatorStyle.MEDIUM,
-                    Constants.SeparatorAlignment.HORIZONTAL));
-                separatorAdded = true;
-            }
-
-            this.applicationsBox.add_child(categoryMenuItem);
-            if (!isActiveMenuItemSet) {
-                isActiveMenuItemSet = true;
-                this.activeMenuItem = categoryMenuItem;
-            }
-        }
+        if (categoryMenuItems.length > 0)
+            this.activeMenuItem = categoryMenuItems[0];
     }
 
     setDefaultMenuView() {
@@ -408,7 +392,7 @@ export class Layout extends BaseMenuLayout {
     }
 
     displayCategoryAppList(appList, category) {
-        this._clearActorsFromBox();
+        this._clearActorsFromBox(null, [this.applicationsGrid]);
         this._insertCategoryHeader();
         this.categoryHeader.setActiveCategory(this.activeCategoryName);
         this._displayAppList(appList, category, this.applicationsGrid);
@@ -437,6 +421,17 @@ export class Layout extends BaseMenuLayout {
             item.destroy();
 
         super._onDestroy();
+
+        // These are only in the layout while their view is shown.
+        for (const item of this.directoryShortcuts) {
+            if (!item.isDestroyed)
+                item.destroy();
+        }
+        this.directoryShortcuts = null;
+        this.categoryHeader.destroy();
+        this.categoryHeader = null;
+        this.externalDevicesBox.destroy();
+        this.externalDevicesBox = null;
     }
 }
 

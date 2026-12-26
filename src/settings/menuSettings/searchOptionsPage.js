@@ -1,8 +1,10 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk';
 
+import * as SettingsUtils from '../settingsUtils.js';
 import {SubPage} from './subPage.js';
 
 import {gettext as _} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
@@ -89,6 +91,7 @@ class ArcMenuSearchOptionsPage extends SubPage {
 
         const searchBorderSwitch = new Gtk.Switch({
             valign: Gtk.Align.CENTER,
+            active: searchBorderEnabled,
         });
         searchBorderSwitch.connect('notify::active', widget => {
             const [oldEnabled_, oldValue] = this._settings.get_value('search-entry-border-radius').deep_unpack();
@@ -127,7 +130,6 @@ class ArcMenuSearchOptionsPage extends SubPage {
             margin_bottom: 10,
         }));
         searchBorderRow.add_suffix(searchBorderSpinButton);
-        searchBorderSwitch.set_active(searchBorderEnabled);
         searchOptionsFrame.add(searchBorderRow);
 
         const searchProvidersFrame = new Adw.PreferencesGroup({
@@ -164,22 +166,28 @@ class ArcMenuSearchOptionsPage extends SubPage {
         this.add(searchProvidersFrame);
 
         this.restoreDefaults = () => {
-            const searchResultsDetails = this._settings.get_default_value('show-search-result-details').unpack();
-            const openWindowsSearchProvider = this._settings.get_default_value('search-provider-open-windows').unpack();
-            const recentFilesSearchProvider = this._settings.get_default_value('search-provider-recent-files').unpack();
-            const highlightSearchResultTerms = this._settings.get_default_value('highlight-search-result-terms').unpack();
-            const maxSearchResults = this._settings.get_default_value('max-search-results').unpack();
-            const [searchBorderEnabled_, defaultSearchBorderValue] = this._settings.get_default_value('search-entry-border-radius').deep_unpack();
-            const searchHidden = this._settings.get_default_value('search-hidden').unpack();
+            SettingsUtils.resetSettings(this._settings, [
+                'search-hidden',
+                'show-search-result-details',
+                'highlight-search-result-terms',
+                'max-search-results',
+                'search-entry-border-radius',
+                'search-provider-open-windows',
+                'search-provider-recent-files',
+            ], () => {
+                hideSearchSwitch.set_active(this._settings.get_boolean('search-hidden'));
+                searchDescriptionsSwitch.set_active(this._settings.get_boolean('show-search-result-details'));
+                highlightSearchResultSwitch.set_active(this._settings.get_boolean('highlight-search-result-terms'));
+                maxSearchResultsScale.set_value(this._settings.get_int('max-search-results'));
 
-            openWindowsSwitch.set_active(openWindowsSearchProvider);
-            recentFilesSwitch.set_active(recentFilesSearchProvider);
-            highlightSearchResultSwitch.set_active(highlightSearchResultTerms);
-            maxSearchResultsScale.set_value(maxSearchResults);
-            searchBorderSpinButton.set_value(defaultSearchBorderValue);
-            searchBorderSwitch.set_active(true);
-            searchDescriptionsSwitch.set_active(searchResultsDetails);
-            hideSearchSwitch.set_active(searchHidden);
+                const [borderEnabled, borderValue] =
+                    this._settings.get_value('search-entry-border-radius').deep_unpack();
+                searchBorderSwitch.set_active(borderEnabled);
+                searchBorderSpinButton.set_value(borderValue);
+
+                openWindowsSwitch.set_active(this._settings.get_boolean('search-provider-open-windows'));
+                recentFilesSwitch.set_active(this._settings.get_boolean('search-provider-recent-files'));
+            });
         };
     }
 });

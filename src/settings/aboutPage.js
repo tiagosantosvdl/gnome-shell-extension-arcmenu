@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-10-09 (see NOTICE).
 import Adw from 'gi://Adw';
 import Gdk from 'gi://Gdk';
 import Gio from 'gi://Gio';
@@ -6,20 +7,11 @@ import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk';
 
 import * as Config from 'resource:///org/gnome/Shell/Extensions/js/misc/config.js';
-import {gettext as _} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import {gettext as _, ngettext} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
-const getGioUnixOutputStream = async () => {
-    try {
-        const {default: GioUnix} = await import('gi://GioUnix');
-        if (GioUnix.OutputStream)
-            return GioUnix.OutputStream;
+import * as SettingsUtils from './settingsUtils.js';
 
-        return Gio.UnixOutputStream;
-    } catch {
-        return Gio.UnixOutputStream;
-    }
-};
-const GioUnixOutputStream = await getGioUnixOutputStream();
+const SCHEMA_PATH = '/org/gnome/shell/extensions/arcmenu/';
 
 export const AboutPage = GObject.registerClass(
 class ArcMenuAboutPage extends Adw.PreferencesPage {
@@ -33,7 +25,6 @@ class ArcMenuAboutPage extends Adw.PreferencesPage {
         const PROJECT_NAME = _('ArcMenu');
         const PROJECT_DESCRIPTION = _('Application Menu Extension for GNOME');
         const PROJECT_IMAGE = 'settings-arcmenu-logo';
-        const SCHEMA_PATH = '/org/gnome/shell/extensions/arcmenu/';
         const VERSION = metadata['version-name'] ? metadata['version-name'] : metadata.version.toString();
 
         // Project Logo, title, description-------------------------------------
@@ -122,27 +113,6 @@ class ArcMenuAboutPage extends Adw.PreferencesPage {
         releaseNotesBox.append(releaseNotesLabel);
         whatsNewGroup.add(releaseNotesBox);
 
-        const enableNotificationsGroup = new Adw.PreferencesGroup({
-            vexpand: true,
-            valign: Gtk.Align.END,
-        });
-        whatsNewPage.add(enableNotificationsGroup);
-
-        const enableNotificationsSwitch = new Gtk.Switch({
-            valign: Gtk.Align.CENTER,
-            active: settings.get_boolean('update-notifier-enabled'),
-        });
-        enableNotificationsSwitch.connect('notify::active', widget => {
-            settings.set_boolean('update-notifier-enabled', widget.get_active());
-        });
-        const enableNotificationsRow = new Adw.ActionRow({
-            title: _('Message Tray Update Notification'),
-            subtitle: _('Show a notification when %s receives an update.').format(_(PROJECT_NAME)),
-            activatable_widget: enableNotificationsSwitch,
-        });
-        enableNotificationsRow.add_suffix(enableNotificationsSwitch);
-        enableNotificationsGroup.add(enableNotificationsRow);
-
         if (metadata.commit) {
             const commitRow = new Adw.ActionRow({
                 title: _('Git Commit'),
@@ -187,11 +157,11 @@ class ArcMenuAboutPage extends Adw.PreferencesPage {
         // -----------------------------------------------------------------------
 
         // Links -----------------------------------------------------------------
-        /* TRANSLATORS: 'PROJECT_NAME' on GitLab*/
-        const gitlabRow = this._createLinkRow(_('%s on GitLab').format(PROJECT_NAME), `${metadata.url}`);
-        infoGroup.add(gitlabRow);
+        /* TRANSLATORS: 'PROJECT_NAME' on GitHub*/
+        const githubRow = this._createLinkRow(_('%s on GitHub').format(PROJECT_NAME), `${metadata.url}`);
+        infoGroup.add(githubRow);
 
-        const reportIssueRow = this._createLinkRow(_('Report an Issue'), `${metadata.url}/-/issues`);
+        const reportIssueRow = this._createLinkRow(_('Report an Issue'), `${metadata.url}/issues`);
         infoGroup.add(reportIssueRow);
         // -----------------------------------------------------------------------
 
@@ -213,22 +183,18 @@ class ArcMenuAboutPage extends Adw.PreferencesPage {
                 {action: Gtk.FileChooserAction.OPEN},
                 _('Open'),
                 filename => {
-                    if (filename && GLib.file_test(filename, GLib.FileTest.EXISTS)) {
-                        const settingsFile = Gio.File.new_for_path(filename);
-                        const [success_, pid_, stdin, stdout, stderr] =
-                                   GLib.spawn_async_with_pipes(
-                                       null,
-                                       ['dconf', 'load', SCHEMA_PATH],
-                                       null,
-                                       GLib.SpawnFlags.SEARCH_PATH | GLib.SpawnFlags.DO_NOT_REAP_CHILD,
-                                       null
-                                   );
+                    if (!filename || !GLib.file_test(filename, GLib.FileTest.EXISTS))
+                        return;
 
-                        const outputStream = new GioUnixOutputStream({fd: stdin, close_fd: true});
-                        GLib.close(stdout);
-                        GLib.close(stderr);
-                        outputStream.splice(settingsFile.read(null),
-                            Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET, null);
+                    try {
+                        const [, contents] = Gio.File.new_for_path(filename).load_contents(null);
+                        const commands = SettingsUtils.getCommandsInSettings(contents);
+                        if (commands.length > 0)
+                            this._confirmCommands(commands, () => this._loadSettings(contents));
+                        else
+                            this._loadSettings(contents);
+                    } catch (e) {
+                        this._reportError(_('Load Settings'), e.message);
                     }
                 }
             );
@@ -243,12 +209,32 @@ class ArcMenuAboutPage extends Adw.PreferencesPage {
                 {action: Gtk.FileChooserAction.SAVE},
                 _('Save'),
                 filename => {
-                    const file = Gio.file_new_for_path(filename);
-                    const raw = file.replace(null, false, Gio.FileCreateFlags.NONE, null);
-                    const out = Gio.BufferedOutputStream.new_sized(raw, 4096);
-
-                    out.write_all(GLib.spawn_command_line_sync(`dconf dump ${SCHEMA_PATH}`)[1], null);
-                    out.close(null);
+                    let proc;
+                    try {
+                        proc = Gio.Subprocess.new(['dconf', 'dump', SCHEMA_PATH],
+                            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+                    } catch (e) {
+                        this._reportError(_('Save Settings'), e.message);
+                        return;
+                    }
+                    proc.communicate_async(null, null, (p, result) => {
+                        try {
+                            const [, stdout, stderr] = p.communicate_finish(result);
+                            // Keep an existing file when there is nothing valid to write.
+                            if (!p.get_successful())
+                                throw new Error(this._decodeOutput(stderr) || `dconf exited with status ${p.get_exit_status()}`);
+                            // replace_contents() refuses empty contents; all-default settings dump nothing.
+                            const stream = Gio.File.new_for_path(filename).replace(null, false,
+                                Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+                            try {
+                                stream.write_all(stdout.toArray(), null);
+                            } finally {
+                                stream.close(null);
+                            }
+                        } catch (e) {
+                            this._reportError(_('Save Settings'), e.message);
+                        }
+                    });
                 }
             );
         });
@@ -392,6 +378,78 @@ class ArcMenuAboutPage extends Adw.PreferencesPage {
         linkRow.add_suffix(image);
 
         return linkRow;
+    }
+
+    _loadSettings(contents) {
+        try {
+            const proc = Gio.Subprocess.new(['dconf', 'load', SCHEMA_PATH],
+                Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+            proc.communicate_async(new GLib.Bytes(contents), null, (p, result) => {
+                try {
+                    const [, , stderr] = p.communicate_finish(result);
+                    if (!p.get_successful())
+                        throw new Error(this._decodeOutput(stderr) || `dconf exited with status ${p.get_exit_status()}`);
+                } catch (e) {
+                    this._reportError(_('Load Settings'), e.message);
+                }
+            });
+        } catch (e) {
+            this._reportError(_('Load Settings'), e.message);
+        }
+    }
+
+    // A file from someone else can hide a command behind a familiar name and icon.
+    _confirmCommands(commands, load) {
+        const dialog = new Gtk.MessageDialog({
+            text: _('Load Settings'),
+            // The number tells about commands further down in the list.
+            secondary_text: ngettext('This file adds %d menu entry that runs a command. Load it only if you trust it.',
+                'This file adds %d menu entries that run a command. Load it only if you trust them all.',
+                commands.length).format(commands.length),
+            message_type: Gtk.MessageType.WARNING,
+            transient_for: this.get_root(),
+            modal: true,
+        });
+        dialog.add_button(_('Cancel'), Gtk.ResponseType.CANCEL);
+        dialog.add_button(_('Load'), Gtk.ResponseType.ACCEPT);
+        dialog.set_default_response(Gtk.ResponseType.CANCEL);
+
+        const list = new Gtk.ListBox({
+            selection_mode: Gtk.SelectionMode.NONE,
+            css_classes: ['boxed-list'],
+        });
+        // Line breaks and characters that are invisible or reverse the text are shown by their number.
+        const visible = text => GLib.markup_escape_text(text.replace(/[\p{C}\p{Zl}\p{Zp}]/gu,
+            character => `\\u{${character.codePointAt(0).toString(16)}}`), -1);
+        for (const {name, command} of commands)
+            list.append(new Adw.ActionRow({title: visible(command), subtitle: visible(name)}));
+        dialog.get_message_area().append(new Gtk.ScrolledWindow({
+            hscrollbar_policy: Gtk.PolicyType.NEVER,
+            max_content_height: 300,
+            propagate_natural_height: true,
+            child: list,
+        }));
+
+        dialog.connect('response', (_dialog, response) => {
+            dialog.destroy();
+            if (response === Gtk.ResponseType.ACCEPT)
+                load();
+        });
+        dialog.show();
+        return dialog;
+    }
+
+    _decodeOutput(bytes) {
+        return bytes ? new TextDecoder().decode(bytes.toArray()).trim() : '';
+    }
+
+    _reportError(action, message) {
+        console.log(`ArcMenu - ${action} failed: ${message}`);
+        const toast = new Adw.Toast({
+            title: GLib.markup_escape_text(`${action}: ${message}`, -1),
+            timeout: 0,
+        });
+        this.get_root()?.add_toast?.(toast);
     }
 
     _showFileChooser(title, params, acceptBtn, acceptHandler) {

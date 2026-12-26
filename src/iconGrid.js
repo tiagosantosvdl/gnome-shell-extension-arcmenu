@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
@@ -108,7 +109,7 @@ export const IconGridLayout = GObject.registerClass({
 
         let columns;
         if (this.firstRowAlign === Clutter.ActorAlign.CENTER) {
-            const visibleChildren = this._visibleChildren;
+            const visibleChildren = this._getVisibleChildren();
             // if the amount of visiblechildren is less than the amount of columns
             // set columns to visiblechildren.length in order to center the items
             columns = visibleChildren.length < this.columns ? visibleChildren.length : this.columns;
@@ -126,8 +127,10 @@ export const IconGridLayout = GObject.registerClass({
         return leftEmptySpace;
     }
 
-    _updateVisibleChildren() {
-        this._visibleChildren = this._children.filter(actor => actor.visible);
+    // Listed when it is needed: a view adds and removes many items at once.
+    _getVisibleChildren() {
+        this._visibleChildren ??= this._children.filter(actor => actor.visible);
+        return this._visibleChildren;
     }
 
     _unlinkItem(item) {
@@ -145,27 +148,37 @@ export const IconGridLayout = GObject.registerClass({
 
         const itemIndex = this._children.indexOf(item);
         this._children.splice(itemIndex, 1);
-        this._updateVisibleChildren();
+        this._visibleChildren = null;
+    }
+
+    _linkItem(item) {
+        this._items.set(item, {
+            actor: item,
+            destroyId: item.connect('destroy', () => this._removeItemData(item)),
+            visibleId: item.connect('notify::visible', () => {
+                this._shouldEaseItems = true;
+                this._visibleChildren = null;
+            }),
+            queueRelayoutId: item.connect('queue-relayout', () => {
+                this._childrenMaxSize = null;
+            }),
+        });
     }
 
     _addItem(item, index) {
         if (index === -1)
             index = this._children.length;
 
-        this._items.set(item, {
-            actor: item,
-            destroyId: item.connect('destroy', () => this._removeItemData(item)),
-            visibleId: item.connect('notify::visible', () => {
-                this._shouldEaseItems = true;
-                this._updateVisibleChildren();
-            }),
-            queueRelayoutId: item.connect('queue-relayout', () => {
-                this._childrenMaxSize = null;
-            }),
-        });
-
+        this._linkItem(item);
         this._children.splice(index, 0, item);
-        this._updateVisibleChildren();
+        this._visibleChildren = null;
+
+        // The keyboard navigation follows the order of the actors.
+        const next = this._children[index + 1];
+        if (next)
+            this._container?.set_child_below_sibling(item, next);
+        else
+            this._container?.set_child_above_sibling(item, null);
     }
 
     vfunc_set_container(container) {
@@ -177,7 +190,7 @@ export const IconGridLayout = GObject.registerClass({
     }
 
     vfunc_get_preferred_height() {
-        const children = this._visibleChildren;
+        const children = this._getVisibleChildren();
         const totalColumns = this.columns;
 
         let minRowHeight = 0;
@@ -217,7 +230,7 @@ export const IconGridLayout = GObject.registerClass({
     }
 
     vfunc_allocate() {
-        const children = this._visibleChildren;
+        const children = this._getVisibleChildren();
         const shouldEaseItems = this._shouldEaseItems;
         const sizeChanged = this._sizeChanged;
         const isRtl = Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
@@ -337,6 +350,75 @@ export const IconGridLayout = GObject.registerClass({
             const item = this._children[i];
             this.removeItem(item);
         }
+    }
+
+    /**
+     * Shows these items, in this order. Items the grid has already stay on it: an item that is
+     * removed and added again has to be styled and allocated again.
+     *
+     * @param {Clutter.Actor[]} items
+     * @returns {boolean} whether the grid changed
+     */
+    setItems(items) {
+        const container = this._container;
+        if (!container)
+            return false;
+
+        const wanted = new Set(items);
+        let changed = wanted.size !== this._children.length;
+
+        for (const item of this._children) {
+            if (wanted.has(item))
+                continue;
+
+            this._unlinkItem(item);
+            if (item.get_parent() === container)
+                container.remove_child(item);
+            changed = true;
+        }
+
+        // Keep the order of the actors the same, as in _addItem().
+        let next = container.get_first_child();
+        let index = 0;
+        for (const item of wanted) {
+            if (item !== this._children[index++])
+                changed = true;
+
+            if (item === next) {
+                next = item.get_next_sibling();
+            } else if (item.get_parent() === container) {
+                container.set_child_below_sibling(item, next);
+                changed = true;
+            } else {
+                const parent = item.get_parent();
+                if (parent instanceof IconGrid)
+                    parent.removeItem(item);
+                else
+                    parent?.remove_child(item);
+
+                if (next)
+                    container.insert_child_below(item, next);
+                else
+                    container.add_child(item);
+                changed = true;
+            }
+
+            if (!this._items.has(item))
+                this._linkItem(item);
+        }
+
+        if (changed) {
+            this._children = [...wanted];
+            this._visibleChildren = null;
+            this._childrenMaxSize = null;
+        }
+        this.skipEasing();
+        return changed;
+    }
+
+    // The next allocation places the items without sliding them there.
+    skipEasing() {
+        this._shouldEaseItems = false;
     }
 
     getItemPosition(item) {
@@ -520,25 +602,22 @@ class ArcMenuIconGrid extends St.Widget {
         source.cancelActions();
         source.dragDropAccepted = true;
 
-        // remove app from folder pinned app list
-        const parent = source.get_parent();
-        const layoutManager = parent.layout_manager;
-        const index = layoutManager.getItemPosition(source);
+        // The first write can destroy the source.
+        const {folderSettings} = source;
 
-        const folderSettings = source.folderSettings;
-
-        const sourceParentChildren = layoutManager.getChildren();
-        const folderPinnedApps = [];
-        for (let i = 0; i < sourceParentChildren.length; i++)
-            folderPinnedApps.push(sourceParentChildren[i].pinnedAppData);
-
-        folderPinnedApps.splice(index, 1);
-        folderSettings.set_value('pinned-apps', new GLib.Variant('aa{ss}', folderPinnedApps));
-
-        // add app to main pinned apps
+        // Add to the main list before removing from the folder: an interruption
+        // between the two writes must not lose the app.
         const pinnedAppsList = ArcMenuManager.settings.get_value('pinned-apps').deepUnpack();
         pinnedAppsList.push(sourceData);
         ArcMenuManager.settings.set_value('pinned-apps', new GLib.Variant('aa{ss}', pinnedAppsList));
+
+        // Remove the app from the folder's setting by id: the folder grid hides
+        // apps that are not installed, so its positions are not setting indices.
+        const folderPinnedApps = folderSettings.get_value('pinned-apps').deepUnpack();
+        const index = folderPinnedApps.findIndex(entry => entry.id === sourceData.id);
+        if (index !== -1)
+            folderPinnedApps.splice(index, 1);
+        folderSettings.set_value('pinned-apps', new GLib.Variant('aa{ss}', folderPinnedApps));
 
         return true;
     }
@@ -599,7 +678,23 @@ class ArcMenuIconGrid extends St.Widget {
         this.layout_manager.removeAllItems();
     }
 
+    setItems(items) {
+        if (this.layout_manager.setItems(items))
+            this.queue_relayout();
+    }
+
+    getItems() {
+        return this.layout_manager.getChildren();
+    }
+
+    skipEasing() {
+        this.layout_manager.skipEasing();
+    }
+
     setColumns(columns) {
+        if (this.layout_manager.columns === columns)
+            return;
+
         this.layout_manager.columns = columns;
         this.queue_relayout();
     }

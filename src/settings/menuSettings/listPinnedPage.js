@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -92,6 +93,21 @@ class ArcMenuListPinnedPage extends SubPage {
             this.settingString = 'pinned-apps';
             this._settings = getSettings(this._extension, folderSchema, folderPath);
             this.restoreDefaultsButton.visible = false;
+
+            // The menu changes folders too (an app dragged out of one). Show
+            // its changes, or the next edit here would write the old rows back.
+            let changedId = 0;
+            this.connect('realize', () => {
+                changedId ||= this._settings.connect('changed::pinned-apps', () => {
+                    if (!this._saving)
+                        this.updatePinnedApps();
+                });
+            });
+            this.connect('unrealize', () => {
+                if (changedId)
+                    this._settings.disconnect(changedId);
+                changedId = 0;
+            });
         }
 
         const shortcutsArray = this._settings.get_value(this.settingString).deep_unpack();
@@ -158,26 +174,22 @@ class ArcMenuListPinnedPage extends SubPage {
         }
 
         this.restoreDefaults = () => {
-            this.frameRows.forEach(child => {
-                this.frame.remove(child);
-            });
-
-            this.frameRows = [];
-            const defaultData = this._settings.get_default_value(this.settingString).deep_unpack();
-
-            this._addRowsToFrame(defaultData);
-            this.saveSettings();
+            this._settings.reset(this.settingString);
+            this._showSetting();
         };
     }
 
     updatePinnedApps() {
+        this._showSetting();
+    }
+
+    _showSetting() {
         this.frameRows.forEach(child => {
             this.frame.remove(child);
         });
         this.frameRows = [];
 
-        const pinnedApps = this._settings.get_value('pinned-apps').deep_unpack();
-        this._addRowsToFrame(pinnedApps);
+        this._addRowsToFrame(this._settings.get_value(this.settingString).deep_unpack());
     }
 
     saveSettings() {
@@ -189,7 +201,12 @@ class ArcMenuListPinnedPage extends SubPage {
             array.push(child.shortcutData);
         });
 
-        this._settings.set_value(this.settingString, new GLib.Variant('aa{ss}', array));
+        this._saving = true;
+        try {
+            this._settings.set_value(this.settingString, new GLib.Variant('aa{ss}', array));
+        } finally {
+            this._saving = false;
+        }
 
         // If in folder pinned app subpage, pop the subpage when no pinned apps left
         if (this.list_type === Constants.MenuSettingsListType.FOLDER_PINNED_APPS && array.length === 0)
@@ -205,7 +222,6 @@ class ArcMenuListPinnedPage extends SubPage {
 
         let appInfo = GioUnixDesktopAppInfo.new(id);
         let shortcutIcon = icon;
-        let rowTitle = name;
 
         if (shortcutIcon === Constants.ShortcutCommands.ARCMENU_ICON || shortcutIcon.includes?.(Constants.ArcMenuLogoSymbolic)) {
             shortcutIcon = Constants.ArcMenuLogoSymbolic;
@@ -226,9 +242,6 @@ class ArcMenuListPinnedPage extends SubPage {
             shortcutIcon = SettingsUtils.getIconStringFromListing(shortcutArray);
         }
 
-        if (appInfo && name === '')
-            rowTitle = appInfo.get_name();
-
         if ((shortcutIcon === '' || shortcutIcon.length < 1) && appInfo)
             shortcutIcon = appInfo.get_icon() ? appInfo.get_icon().to_string() : '';
 
@@ -236,11 +249,11 @@ class ArcMenuListPinnedPage extends SubPage {
             shortcutIcon = 'folder-symbolic';
 
         row.gicon = Gio.Icon.new_for_string(shortcutIcon);
-        row.title = GLib.markup_escape_text(rowTitle, -1);
+        row.title = GLib.markup_escape_text(name || appInfo?.get_name() || id, -1);
 
         if (id.endsWith('.desktop') && !appInfo) {
             row.gicon = Gio.Icon.new_for_string('dialog-warning-symbolic');
-            row.title = `<b><i>${_('Invalid Shortcut')}</i></b> - ${row.title ? _(row.title) : id}`;
+            row.title = `<b><i>${_('Invalid Shortcut')}</i></b> - ${row.title}`;
             row.css_classes = ['error'];
         } else {
             row.css_classes = [];

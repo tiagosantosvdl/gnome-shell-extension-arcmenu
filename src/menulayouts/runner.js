@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
@@ -161,11 +162,13 @@ export class Layout extends BaseMenuLayout {
             break;
         case MenuView.FREQUENT_APPS:
             this.applicationsScrollBox.visible = true;
+            this._clearActorsFromBox();
             this.displayFrequentApps();
             break;
         case MenuView.DEFAULT:
         default:
             this.applicationsScrollBox.visible = false;
+            this._clearActorsFromBox();
             break;
         }
     }
@@ -188,24 +191,19 @@ export class Layout extends BaseMenuLayout {
         labelRow.style = `padding-bottom: ${Spacing}px;`;
         this.applicationsBox.add_child(labelRow);
 
-        const frequentAppsList = [];
-        for (let i = 0; i < mostUsed.length; i++) {
-            if (mostUsed[i] && mostUsed[i].get_app_info().should_show()) {
-                const item = new MW.ApplicationMenuItem(this, mostUsed[i], Constants.DisplayType.LIST);
-                frequentAppsList.push(item);
-            }
-        }
-        let activeMenuItemSet = false;
-        const maxApps = Math.min(10, frequentAppsList.length);
-        for (let i = 0; i < maxApps; i++) {
-            const item = frequentAppsList[i];
-            if (item.get_parent())
-                item.get_parent().remove_child(item);
+        const maxApps = 10;
+        let added = 0;
+        for (let i = 0; added < maxApps && i < mostUsed.length; i++) {
+            if (!mostUsed[i]?.get_app_info().should_show())
+                continue;
+
+            const item = new MW.ApplicationMenuItem(this, mostUsed[i], Constants.DisplayType.LIST);
             this.applicationsBox.add_child(item);
-            if (!activeMenuItemSet) {
-                activeMenuItemSet = true;
+            // The items are made for this display.
+            this._trackTransientItem(item);
+            if (added === 0)
                 this.activeMenuItem = item;
-            }
+            added++;
         }
     }
 

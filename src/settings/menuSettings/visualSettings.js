@@ -1,9 +1,11 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk';
 
 import * as Constants from '../../constants.js';
+import * as SettingsUtils from '../settingsUtils.js';
 import {SubPage} from './subPage.js';
 
 import {gettext as _} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
@@ -108,6 +110,7 @@ class ArcMenuVisualSettingsPage extends SubPage {
 
         const menuArrowRiseSwitch = new Gtk.Switch({
             valign: Gtk.Align.CENTER,
+            active: menuArrowRiseEnabled,
         });
         menuArrowRiseSwitch.connect('notify::active', widget => {
             const [oldEnabled_, oldValue] = this._settings.get_value('menu-arrow-rise').deep_unpack();
@@ -137,7 +140,6 @@ class ArcMenuVisualSettingsPage extends SubPage {
             margin_bottom: 10,
         }));
         menuArrowRiseRow.add_suffix(menuArrowRiseSpinButton);
-        menuArrowRiseSwitch.set_active(menuArrowRiseEnabled);
         generalSettingsFrame.add(menuArrowRiseRow);
 
         const iconsSizeFrame = new Adw.PreferencesGroup({
@@ -155,28 +157,32 @@ class ArcMenuVisualSettingsPage extends SubPage {
             [_('Large Wide'), Constants.GridIconSizes.LARGE_RECT],
         ];
 
-        let isUpdating = false;
-        const updateGridIconSetting = value => {
-            if (isUpdating)
-                return;
+        const isDefaultGridIconSize = value => value.width === Constants.GridIconSizes.DEFAULT.width &&
+            value.height === Constants.GridIconSizes.DEFAULT.height &&
+            value.size === Constants.GridIconSizes.DEFAULT.size;
 
+        let isUpdating = false;
+        const showGridIconSize = value => {
             isUpdating = true;
 
-            const isDefault = value.width === Constants.GridIconSizes.DEFAULT.width &&
-                value.height === Constants.GridIconSizes.DEFAULT.height &&
-                value.size === Constants.GridIconSizes.DEFAULT.size;
-            menuButton.visible = !isDefault;
+            const hasCustomSize = !isDefaultGridIconSize(value);
+            gridIconsSizeRow.enable_expansion = hasCustomSize;
+            menuButton.visible = hasCustomSize;
 
             iconSizeGridWidth.value = value.width;
             iconSizeGridHeight.value = value.height;
             iconSizeGridIconSize.value = value.size;
-            this._settings.set_value('icon-size-grid', new GLib.Variant('a{si}', value));
             isUpdating = false;
         };
+        const updateGridIconSetting = value => {
+            if (isUpdating)
+                return;
+
+            showGridIconSize(value);
+            this._settings.set_value('icon-size-grid', new GLib.Variant('a{si}', value));
+        };
         const iconSizeGrid = this._settings.get_value('icon-size-grid').deepUnpack();
-        const isDefault = iconSizeGrid.width === Constants.GridIconSizes.DEFAULT.width &&
-            iconSizeGrid.height === Constants.GridIconSizes.DEFAULT.height &&
-            iconSizeGrid.size === Constants.GridIconSizes.DEFAULT.size;
+        const isDefault = isDefaultGridIconSize(iconSizeGrid);
 
         const gridIconsSizeRow = new Adw.ExpanderRow({
             title: _('Grid Menu Items'),
@@ -295,21 +301,33 @@ class ArcMenuVisualSettingsPage extends SubPage {
         });
         iconsSizeFrame.add(miscIconSizeRow);
 
+        const iconSizeRows = [menuItemIconSizeRow, quickLinksIconSizeRow, menuCategoryIconSizeRow, buttonIconSizeRow,
+            miscIconSizeRow];
+
         this.restoreDefaults = () => {
-            heightSpinButton.set_value(this._settings.get_default_value('menu-height').unpack());
-            widthSpinButton.set_value(this._settings.get_default_value('menu-width-adjustment').unpack());
-            menuWidthSpinButton.set_value(this._settings.get_default_value('left-panel-width').unpack());
-            rightPanelWidthSpinButton.set_value(this._settings.get_default_value('right-panel-width').unpack());
-            menuItemIconSizeRow.selected = 0;
-            menuCategoryIconSizeRow.selected = 0;
-            buttonIconSizeRow.selected = 0;
-            quickLinksIconSizeRow.selected = 0;
-            miscIconSizeRow.selected = 0;
-            menuLocationRow.selected = 0;
-            const [menuRiseEnabled_, menuRiseDefault] =
-                this._settings.get_default_value('menu-arrow-rise').deep_unpack();
-            menuArrowRiseSpinButton.set_value(menuRiseDefault);
-            menuArrowRiseSwitch.set_active(false);
+            SettingsUtils.resetSettings(this._settings, [
+                'menu-height',
+                'left-panel-width',
+                'right-panel-width',
+                'menu-width-adjustment',
+                'force-menu-location',
+                'menu-arrow-rise',
+                'icon-size-grid',
+                ...iconSizeRows.map(row => row.settingName),
+            ], () => {
+                heightSpinButton.set_value(this._settings.get_int('menu-height'));
+                menuWidthSpinButton.set_value(this._settings.get_int('left-panel-width'));
+                rightPanelWidthSpinButton.set_value(this._settings.get_int('right-panel-width'));
+                widthSpinButton.set_value(this._settings.get_int('menu-width-adjustment'));
+                menuLocationRow.selected = this._settings.get_enum('force-menu-location');
+
+                const [riseEnabled, riseValue] = this._settings.get_value('menu-arrow-rise').deep_unpack();
+                menuArrowRiseSwitch.set_active(riseEnabled);
+                menuArrowRiseSpinButton.set_value(riseValue);
+
+                showGridIconSize(this._settings.get_value('icon-size-grid').deepUnpack());
+                iconSizeRows.forEach(row => row.showSetting());
+            });
         };
     }
 
@@ -401,10 +419,7 @@ class ArcMenuVisualSettingsPage extends SubPage {
         }
 
         let isUpdating = false;
-        const updateSetting = value => {
-            if (isUpdating)
-                return;
-
+        const showValue = value => {
             isUpdating = true;
 
             // eslint-disable-next-line no-shadow
@@ -412,6 +427,7 @@ class ArcMenuVisualSettingsPage extends SubPage {
             // eslint-disable-next-line no-shadow
             const isHidden = value === Constants.IconSizes.HIDDEN;
 
+            expanderRow.enable_expansion = !isDefault;
             spinButton.visible = !isHidden;
             menuButton.visible = !isDefault;
             hiddenLabel.visible = isHidden;
@@ -422,11 +438,20 @@ class ArcMenuVisualSettingsPage extends SubPage {
             if (!isDefault && !isHidden)
                 spinButton.set_value(value);
 
-            this._settings.set_int(rowDetails.setting, value);
             isUpdating = false;
         };
+        const updateSetting = value => {
+            if (isUpdating)
+                return;
 
-        updateSetting(currentValue);
+            showValue(value);
+            this._settings.set_int(rowDetails.setting, value);
+        };
+
+        showValue(currentValue);
+
+        expanderRow.settingName = rowDetails.setting;
+        expanderRow.showSetting = () => showValue(this._settings.get_int(rowDetails.setting));
 
         return expanderRow;
     }

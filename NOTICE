@@ -1,0 +1,24 @@
+ArcMenu, modified version
+
+This is a modified version of ArcMenu,
+https://gitlab.com/arcmenu/ArcMenu,
+by Andrew Zaech, AndyC, Alexander Rüedlinger and contributors, whom README.md
+names together with the translators.
+
+Modified by Tiago Santos since 2026-10-09, starting from upstream commit
+80146e9 of 2026-10-06.
+Source files changed from the original carry a line with the date of their first
+change.
+
+The code is licensed under the GNU General Public License, version 2 or (at
+your option) any later version; see LICENSE. It contains icons under version 3
+(below), so the extension as a whole is distributed under version 3; see
+COPYING.GPL3.
+
+Icons:
+- ArcMenu logo and icons by AndyC: CC BY-SA 4.0
+- Category icons from Ubuntu Yaru (https://github.com/ubuntu/yaru): CC BY-SA 4.0
+- Category icons from MoreWaita (https://github.com/somepaulo/MoreWaita): GNU
+  General Public License, version 3
+- Distribution logos are trademarks of their owners; see README.md.
+CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/

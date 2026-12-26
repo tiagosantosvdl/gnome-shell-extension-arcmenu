@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
@@ -154,8 +155,12 @@ class ArcMenuFineTunePage extends SubPage {
         recentAppsRow.add_suffix(clearRecentAppsButton);
 
         this.restoreDefaults = () => {
-            settingsData.forEach(data => {
-                SettingsUtils.resetSetting(this._settings, data.key, data.widget);
+            SettingsUtils.resetSettings(this._settings, settingsData.map(({key}) => key), () => {
+                // Enums cannot be bound to a ComboRow: show their defaults here
+                settingsData.forEach(({key, widget}) => {
+                    if (widget)
+                        widget.selected = this._settings.get_enum(key);
+                });
             });
         };
     }

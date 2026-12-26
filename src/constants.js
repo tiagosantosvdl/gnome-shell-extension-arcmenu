@@ -1,4 +1,5 @@
-export const DASH_TO_PANEL_UUID = 'dash-to-panel@jderose9.github.com';
+// Modified by Tiago Santos since 2026-10-09 (see NOTICE).
+export const DASH_TO_PANEL_UUID = 'dash-to-panel@tiagosantosvdl.github.io';
 export const AZTASKBAR_UUID = 'aztaskbar@aztaskbar.gitlab.com';
 export const RESOURCE_PATH = 'resource:///org/gnome/shell/extensions/arcmenu/icons/scalable';
 
@@ -308,7 +309,7 @@ export const ShortcutCommands = {
     MUSIC: 'ArcMenu_Music',
     PICTURES: 'ArcMenu_Pictures',
     VIDEOS: 'ArcMenu_Videos',
-    ARCMENU_SETTINGS: 'gnome-extensions prefs arcmenu@arcmenu.com',
+    ARCMENU_SETTINGS: 'gnome-extensions prefs arcmenu@tiagosantosvdl.github.io',
     FOLDER: 'ArcMenu_Folder',
     OVERVIEW: 'ArcMenu_ActivitiesOverview',
     SHOW_APPS: 'ArcMenu_ShowAllApplications',

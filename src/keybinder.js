@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
@@ -11,6 +12,9 @@ import * as Constants from './constants.js';
 import {connectSettings, Debouncer} from './utils.js';
 
 const MUTTER_SCHEMA = 'org.gnome.mutter';
+// The menus are toggled over the desktop, the overview and open menus, never
+// over system-modal dialogs or the lock screen.
+export const TOGGLE_MODES = Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW | Shell.ActionMode.POPUP;
 const [ShellVersion] = Config.PACKAGE_VERSION.split('.').map(s => Number(s));
 
 export class Keybinder extends EventEmitter {
@@ -135,15 +139,39 @@ class OverlayKeybinder {
     constructor() {
         this._ignoreHotKeyChangedEvent = false;
         this.enabled = false;
+        this._hotkey = null;
 
         this._mutterSettings = new Gio.Settings({'schema': MUTTER_SCHEMA});
-
-        this._oldOverlayKey = this._mutterSettings.get_value('overlay-key');
+        this._userOverlayKey = this._getUserOverlayKey();
 
         this._mutterSettings.connectObject('changed::overlay-key', () => {
-            if (!this._ignoreHotKeyChangedEvent)
-                this._oldOverlayKey = this._mutterSettings.get_value('overlay-key');
+            // ArcMenu's own write, or a notification for the whole settings
+            // path while ArcMenu's hotkey is set, is not the user's value.
+            if (this._ignoreHotKeyChangedEvent)
+                return;
+            if (this.enabled && this._mutterSettings.get_string('overlay-key') === this._hotkey)
+                return;
+            this._userOverlayKey = this._getUserOverlayKey();
         }, this);
+    }
+
+    // The value the user set, or null when the key has its default value. A
+    // user value equal to the default (left by older versions of ArcMenu) is
+    // treated as the default, so that later changes of the default apply.
+    _getUserOverlayKey() {
+        const userValue = this._mutterSettings.get_user_value('overlay-key');
+        if (userValue?.equal(this._mutterSettings.get_default_value('overlay-key')))
+            return null;
+        return userValue;
+    }
+
+    _restoreUserOverlayKey() {
+        this._ignoreHotKeyChangedEvent = true;
+        if (this._userOverlayKey)
+            this._mutterSettings.set_value('overlay-key', this._userOverlayKey);
+        else
+            this._mutterSettings.reset('overlay-key');
+        this._ignoreHotKeyChangedEvent = false;
     }
 
     enable(hotkey, handler) {
@@ -151,11 +179,21 @@ class OverlayKeybinder {
             return;
 
         this.enabled = true;
+        this._hotkey = hotkey;
 
         this._ignoreHotKeyChangedEvent = true;
 
         this._mutterSettings.set_string('overlay-key', hotkey);
-        Main.wm.allowKeybinding('overlay-key', Shell.ActionMode.ALL);
+        Main.wm.allowKeybinding('overlay-key', TOGGLE_MODES);
+
+        // GNOME Shell does not disable extensions when the session ends. Put
+        // the user's overlay key back, or the next session would read
+        // ArcMenu's hotkey as the original value and the original would be lost.
+        global.connectObject('shutdown', () => {
+            this._restoreUserOverlayKey();
+            this._ignoreHotKeyChangedEvent = true;
+            Gio.Settings.sync();
+        }, this);
 
         if (Main.layoutManager._startingUp) {
             Main.layoutManager.connectObject('startup-complete', () => {
@@ -174,9 +212,13 @@ class OverlayKeybinder {
             return;
 
         this.enabled = false;
+        this._hotkey = null;
+        this._restoreUserOverlayKey();
         this._ignoreHotKeyChangedEvent = true;
-        this._mutterSettings.set_value('overlay-key', this._oldOverlayKey);
 
+        // A pending override would block the Shell's handler once more.
+        Main.layoutManager.disconnectObject(this);
+        global.disconnectObject(this);
         global.display.disconnectObject(this);
 
         if (this.defaultOverlayKeyID) {
@@ -197,12 +239,12 @@ class OverlayKeybinder {
 
         GObject.signal_handler_block(global.display, this.defaultOverlayKeyID);
 
-        Main.wm.allowKeybinding('overlay-key', Shell.ActionMode.ALL);
+        Main.wm.allowKeybinding('overlay-key', TOGGLE_MODES);
 
         global.display.connectObject('overlay-key', () => {
             handler();
             // PopShell Workaround
-            Main.wm.allowKeybinding('overlay-key', Shell.ActionMode.ALL);
+            Main.wm.allowKeybinding('overlay-key', TOGGLE_MODES);
         }, this);
     }
 
@@ -228,8 +270,7 @@ class CustomKeybinder {
 
         Main.wm.addKeybinding(settingName, this._settings,
             Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
-            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW | Shell.ActionMode.POPUP,
-            handler);
+            TOGGLE_MODES, handler);
     }
 
     unbind(id) {

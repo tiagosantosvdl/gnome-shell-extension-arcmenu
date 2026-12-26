@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 /*
  * Credits: this file is a copy of GNOME's 'placeDisplay.js' file from the 'Places Status Indicator' extension.
  * https://gitlab.gnome.org/GNOME/gnome-shell-extensions/-/blob/main/extensions/places-menu/placeDisplay.js
@@ -7,16 +8,22 @@ import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js'
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import Shell from 'gi://Shell';
 import {EventEmitter} from 'resource:///org/gnome/shell/misc/signals.js';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as ShellMountOperation from 'resource:///org/gnome/shell/ui/shellMountOperation.js';
+import * as Util from 'resource:///org/gnome/shell/misc/util.js';
+
+import {getFileName, getFilePath} from './fileNames.js';
 
 Gio._promisify(Gio.AppInfo, 'launch_default_for_uri_async');
 Gio._promisify(Gio.File.prototype, 'mount_enclosing_volume');
+Gio._promisify(Gio.File.prototype, 'load_contents_async');
+Gio._promisify(Gio.File.prototype, 'query_info_async');
+Gio._promisify(Gio.Volume.prototype, 'mount');
 
 const BACKGROUND_SCHEMA = 'org.gnome.desktop.background';
+const QUERY_TIMEOUT = 2000;
 
 const Hostname1Iface = '<node> \
 <interface name="org.freedesktop.hostname1"> \
@@ -24,6 +31,52 @@ const Hostname1Iface = '<node> \
 </interface> \
 </node>';
 const Hostname1 = Gio.DBusProxy.makeProxyWrapper(Hostname1Iface);
+
+/**
+ * Queries a file for something that cannot wait for it: a file on an unresponsive network mount
+ * may never answer.
+ *
+ * @param {Gio.File} file
+ * @param {string} attributes
+ * @param {Gio.Cancellable} cancellable
+ * @returns {Promise<Gio.FileInfo|null>} null when the file does not answer within QUERY_TIMEOUT or
+ * the query is cancelled; rejects when the query fails
+ */
+function queryInfoInTime(file, attributes, cancellable) {
+    return new Promise((resolve, reject) => {
+        let timeoutId = 0;
+        let cancelledId = 0;
+        const settle = () => {
+            if (timeoutId)
+                GLib.source_remove(timeoutId);
+            timeoutId = 0;
+            if (cancelledId)
+                cancellable.disconnect(cancelledId);
+            cancelledId = 0;
+        };
+        timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, QUERY_TIMEOUT, () => {
+            timeoutId = 0;
+            settle();
+            resolve(null);
+            return GLib.SOURCE_REMOVE;
+        });
+        // Gio.Cancellable.connect() runs the callback at once if already
+        // cancelled. Disconnecting from inside the callback deadlocks.
+        cancelledId = cancellable.connect(() => {
+            cancelledId = 0;
+            settle();
+            resolve(null);
+        });
+        file.query_info_async(attributes, Gio.FileQueryInfoFlags.NONE,
+            GLib.PRIORITY_DEFAULT, cancellable).then(info => {
+            settle();
+            resolve(info);
+        }, error => {
+            settle();
+            reject(error);
+        });
+    });
+}
 
 export class PlaceInfo extends EventEmitter {
     constructor(...params) {
@@ -35,6 +88,9 @@ export class PlaceInfo extends EventEmitter {
     _init(kind, file, name, icon) {
         this.kind = kind;
         this.file = file;
+        if (!name && getFilePath(file) === GLib.get_home_dir())
+            name = _('Home');
+        this._isNamed = !!name;
         this.name = name || this._getFileName();
         this.icon = icon ? new Gio.ThemedIcon({name: icon}) : this.getIcon();
     }
@@ -48,27 +104,32 @@ export class PlaceInfo extends EventEmitter {
         return false;
     }
 
-    async _ensureMountAndLaunch(context, tryMount) {
+    // Mounting adds a mount, and the places are then rebuilt: this place is
+    // destroyed while it waits, so it keeps what it needs from the start.
+    async _ensureMountAndLaunch(place, context, tryMount) {
+        const {file, name, icon} = place;
         try {
-            await Gio.AppInfo.launch_default_for_uri_async(this.file.get_uri(), context, null);
+            await Gio.AppInfo.launch_default_for_uri_async(file.get_uri(), context, null);
         } catch (err) {
             if (!err.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_MOUNTED)) {
-                Main.notifyError(_('Failed to launch “%s”').format(this.name), err.message);
+                Main.notifyError(_('Failed to launch “%s”').format(name), err.message);
                 return;
             }
 
+            // ShellMountOperation asks its source for an icon and a drive.
             const source = {
-                get_icon: () => this.icon,
+                get_icon: () => icon,
+                get_drive: () => null,
             };
             const op = new ShellMountOperation.ShellMountOperation(source);
             try {
-                await this.file.mount_enclosing_volume(0, op.mountOp, null);
+                await file.mount_enclosing_volume(0, op.mountOp, null);
 
                 if (tryMount)
-                    this._ensureMountAndLaunch(context, false);
+                    this._ensureMountAndLaunch(place, context, false);
             } catch (e) {
                 if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.FAILED_HANDLED))
-                    Main.notifyError(_('Failed to mount volume for “%s”').format(this.name), e.message);
+                    Main.notifyError(_('Failed to mount volume for “%s”').format(name), e.message);
             } finally {
                 op.close();
             }
@@ -77,28 +138,15 @@ export class PlaceInfo extends EventEmitter {
 
     launch(timestamp) {
         const launchContext = global.create_app_launch_context(timestamp, -1);
-        this._ensureMountAndLaunch(launchContext, true);
+        const {file, name, icon} = this;
+        this._ensureMountAndLaunch({file, name, icon}, launchContext, true);
     }
 
     getIcon() {
-        this.file.query_info_async('standard::symbolic-icon',
-            Gio.FileQueryInfoFlags.NONE,
-            0,
-            null,
-            (file, result) => {
-                try {
-                    const info = file.query_info_finish(result);
-                    this.icon = info.get_symbolic_icon();
-                    this.emit('changed');
-                } catch (e) {
-                    if (e instanceof Gio.IOErrorEnum)
-                        return;
-                    throw e;
-                }
-            });
+        this._queryInfo();
 
-        // return a generic icon for this kind for now, until we have the
-        // icon from the query info above
+        // return a generic icon for this kind for now, until the query above
+        // answers
         switch (this.kind) {
         case 'network':
             return new Gio.ThemedIcon({name: 'folder-remote-symbolic'});
@@ -114,17 +162,122 @@ export class PlaceInfo extends EventEmitter {
         }
     }
 
-    _getFileName() {
-        if (this.file.get_path() === GLib.get_home_dir())
-            return _('Home');
+    // The icon and the name on the disk follow when the file answers: the menu
+    // is built meanwhile, and one on an unresponsive network mount may never.
+    async _queryInfo() {
+        const {file} = this;
+        let info;
         try {
-            const info = this.file.query_info('standard::display-name', 0, null);
-            return info.get_display_name();
-        } catch (e) {
-            if (e instanceof Gio.IOErrorEnum)
-                return this.file.get_basename();
-            throw e;
+            info = await file.query_info_async(this._queryAttributes, Gio.FileQueryInfoFlags.NONE,
+                GLib.PRIORITY_DEFAULT, null);
+        } catch {
+            info = null;
         }
+
+        // Without a file this place was destroyed meanwhile.
+        if (this.file)
+            this._setInfo(info);
+    }
+
+    get _queryAttributes() {
+        return 'standard::symbolic-icon,standard::display-name';
+    }
+
+    /**
+     * @param {Gio.FileInfo|null} info null when the file cannot be queried, for example because it does not exist
+     */
+    _setInfo(info) {
+        if (!info)
+            return;
+
+        this.icon = info.get_symbolic_icon() ?? this.icon;
+        if (!this._isNamed)
+            this.name = info.get_display_name();
+        this.emit('changed');
+    }
+
+    // The name until the file answers.
+    _getFileName() {
+        switch (this.file.get_uri_scheme()) {
+        case 'network':
+            return _('Network');
+        case 'recent':
+            return _('Recent');
+        default:
+            return getFileName(this.file);
+        }
+    }
+}
+
+/**
+ * A shortcut with a text the user typed: a file or folder when there is one by that name, else a
+ * command. The shortcut starts as what the text looks like and changes when the disk has answered.
+ */
+export class PathInfo extends PlaceInfo {
+    /**
+     * @param {string} text
+     * @param {string|null} title
+     * @param {string} [iconName] the icon of a command; a file shows its own
+     */
+    _init(text, title, iconName = '') {
+        this._text = text;
+        this._title = title;
+        this._iconName = iconName;
+        this._isCommand = !text.startsWith('/');
+        this._hasAnswered = false;
+        super._init('special', Gio.File.new_for_path(text), title);
+        if (this._isCommand)
+            this._showCommand();
+    }
+
+    get _queryAttributes() {
+        return `${super._queryAttributes},standard::type`;
+    }
+
+    _showCommand() {
+        this.name = this._title || this._text;
+        this.icon = Gio.Icon.new_for_string(this._iconName);
+    }
+
+    _setInfo(info) {
+        const wasCommand = this._isCommand;
+        this._isCommand = !info;
+        this._hasAnswered = true;
+        if (info) {
+            super._setInfo(info);
+        } else if (!wasCommand) {
+            this._showCommand();
+            this.emit('changed');
+        }
+    }
+
+    launch(timestamp) {
+        const context = global.create_app_launch_context(timestamp, -1);
+        const {file, name, icon} = this;
+        this._launchText({file, name, icon}, context);
+    }
+
+    async _launchText(place, context) {
+        let {_isCommand: isCommand, _hasAnswered: hasAnswered} = this;
+
+        // What the shortcut shows as a file or folder is only opened, also when a program has taken
+        // its place: others may be able to replace a folder that is shared. A command can have
+        // become a folder since the menu was built, for example one on a disk connected later.
+        if (isCommand || !hasAnswered) {
+            try {
+                const info = await queryInfoInTime(place.file, this._queryAttributes, new Gio.Cancellable());
+                if (info)
+                    isCommand = hasAnswered && info.get_file_type() !== Gio.FileType.DIRECTORY;
+            } catch {
+                isCommand = true;
+            }
+        }
+
+        // A desktop file is no command: the menu starts installed applications by their name.
+        if (isCommand && !this._text.endsWith('.desktop'))
+            Util.spawnCommandLine(this._text);
+        else
+            this._ensureMountAndLaunch(place, context, true);
     }
 }
 
@@ -237,13 +390,32 @@ const PlaceVolumeInfo = class ArcMenuPlaceVolumeInfo extends PlaceInfo {
             return;
         }
 
-        this._volume.mount(0, null, null, (volume, result) => {
-            volume.mount_finish(result);
+        this._mountAndLaunch(timestamp);
+    }
+
+    async _mountAndLaunch(timestamp) {
+        // The new mount rebuilds the places and destroys this one meanwhile.
+        const volume = this._volume;
+        const {name, icon} = this;
+        // A mount operation lets the Shell ask for credentials.
+        const op = new ShellMountOperation.ShellMountOperation(volume);
+        try {
+            await volume.mount(0, op.mountOp, null);
 
             const mount = volume.get_mount();
+            if (!mount)
+                throw new Error(_('The volume has no mount.'));
+
+            // A later launch of this place, if it is still shown, opens the mount.
             this.file = mount.get_root();
-            super.launch(timestamp);
-        });
+            const launchContext = global.create_app_launch_context(timestamp, -1);
+            this._ensureMountAndLaunch({file: this.file, name, icon}, launchContext, true);
+        } catch (e) {
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.FAILED_HANDLED))
+                Main.notifyError(_('Failed to mount volume for “%s”').format(name), e.message);
+        } finally {
+            op.close();
+        }
     }
 
     getIcon() {
@@ -294,27 +466,26 @@ export const PlacesManager = class ArcMenuPlacesManager extends EventEmitter {
 
         this._bookmarksFile = this._findBookmarksFile();
         this._bookmarkTimeoutId = 0;
-        this._monitor = null;
 
-        if (this._bookmarksFile) {
-            this._monitor = this._bookmarksFile.monitor_file(Gio.FileMonitorFlags.NONE, null);
-            this._monitor.connect('changed', () => {
-                if (this._bookmarkTimeoutId > 0)
-                    return;
-                /* Defensive event compression */
-                this._bookmarkTimeoutId = GLib.timeout_add(
-                    GLib.PRIORITY_DEFAULT, 100, () => {
-                        this._bookmarkTimeoutId = 0;
-                        this._reloadBookmarks();
-                        return false;
-                    });
-            });
+        this._monitor = this._bookmarksFile.monitor_file(Gio.FileMonitorFlags.NONE, null);
+        this._monitor.connect('changed', () => {
+            if (this._bookmarkTimeoutId > 0)
+                return;
+            /* Defensive event compression */
+            this._bookmarkTimeoutId = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT, 100, () => {
+                    this._bookmarkTimeoutId = 0;
+                    this._reloadBookmarks();
+                    return false;
+                });
+        });
 
-            this._reloadBookmarks();
-        }
+        this._reloadBookmarks();
     }
 
     destroy() {
+        this._bookmarksCancellable?.cancel();
+        this._bookmarksCancellable = null;
         this._places.special.forEach(p => p.destroy());
         this._settings?.disconnectObject(this);
         this._settings = null;
@@ -350,17 +521,7 @@ export const PlacesManager = class ArcMenuPlacesManager extends EventEmitter {
             if (!specialPath || specialPath === homePath)
                 continue;
 
-            const file = Gio.File.new_for_path(specialPath);
-            let info;
-            try {
-                info = new PlaceInfo('special', file);
-            } catch (e) {
-                if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
-                    continue;
-                throw e;
-            }
-
-            specials.push(info);
+            specials.push(new PlaceInfo('special', Gio.File.new_for_path(specialPath)));
         }
 
         specials.sort((a, b) => GLib.utf8_collate(a.name, b.name));
@@ -455,18 +616,35 @@ export const PlacesManager = class ArcMenuPlacesManager extends EventEmitter {
                 return Gio.File.new_for_path(paths[i]);
         }
 
-        return null;
+        // The file manager creates this file with the first bookmark.
+        return Gio.File.new_for_path(paths[0]);
     }
 
-    _reloadBookmarks() {
-        this._bookmarks = [];
+    // Reads the bookmarks without blocking the Shell: a bookmark on an
+    // unresponsive network mount would otherwise freeze it.
+    async _reloadBookmarks() {
+        this._bookmarksCancellable?.cancel();
+        const cancellable = new Gio.Cancellable();
+        this._bookmarksCancellable = cancellable;
 
-        const content = Shell.get_file_contents_utf8_sync(this._bookmarksFile.get_path());
-        const lines = content.split('\n');
+        let content;
+        try {
+            // The promisified call drops the leading success flag.
+            const [bytes] = await this._bookmarksFile.load_contents_async(cancellable);
+            content = new TextDecoder().decode(bytes);
+        } catch (e) {
+            if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                return;
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) {
+                console.log(`ArcMenu - Could not read bookmarks: ${e.message}`);
+                return;
+            }
+            // Without the file there are no bookmarks.
+            content = '';
+        }
 
-        const bookmarks = [];
-        for (let i = 0; i < lines.length; i++) {
-            const line = lines[i];
+        const entries = [];
+        for (const line of content.split('\n')) {
             const components = line.split(' ');
             const [bookmark] = components;
 
@@ -474,37 +652,53 @@ export const PlacesManager = class ArcMenuPlacesManager extends EventEmitter {
                 continue;
 
             const file = Gio.File.new_for_uri(bookmark);
-            if (file.is_native() && !file.query_exists(null))
-                continue;
-
-            let duplicate = false;
-            for (let j = 0; j < this._places.special.length; j++) {
-                if (file.equal(this._places.special[j].file)) {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if (duplicate)
-                continue;
-            for (let j = 0; j < bookmarks.length; j++) {
-                if (file.equal(bookmarks[j].file)) {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if (duplicate)
-                continue;
-
-            let label = null;
-            if (components.length > 1)
-                label = components.slice(1).join(' ');
-
-            bookmarks.push(new PlaceInfo('bookmarks', file, label));
+            const label = components.slice(1).join(' ') || null;
+            entries.push({file, label});
         }
 
+        // Native bookmarks that no longer exist are left out; the query also
+        // gives the display name the bookmark is shown with when it has no label.
+        // A location that does not answer in time keeps its bookmark, named
+        // after the file, so one unresponsive mount does not hide the others.
+        const results = await Promise.all(entries.map(async ({file, label}) => {
+            const fallback = {file, name: label ?? (getFileName(file) || file.get_uri())};
+            let info;
+            try {
+                info = await queryInfoInTime(file, 'standard::display-name', cancellable);
+            } catch {
+                return file.is_native() ? null : fallback;
+            }
+            if (!info)
+                return fallback;
+            const name = getFilePath(file) === GLib.get_home_dir() ? _('Home') : info.get_display_name();
+            return {file, name: label ?? name};
+        }));
+
+        if (cancellable.is_cancelled())
+            return;
+
+        const bookmarks = [];
+        for (const result of results) {
+            if (!result)
+                continue;
+
+            const {file, name} = result;
+            const isDuplicate = place => file.equal(place.file);
+            if (this._places.special.some(isDuplicate) || bookmarks.some(isDuplicate))
+                continue;
+
+            bookmarks.push(new PlaceInfo('bookmarks', file, name));
+        }
+
+        const hadBookmarks = this._places.bookmarks.length > 0;
         this._places.bookmarks = bookmarks;
 
         this.emit('bookmarks-updated');
+        // The device and network sections show a separator when there are
+        // bookmarks, and bookmarks arrive after those sections are shown.
+        // Redisplaying a section destroys its places, so rebuild them.
+        if (hadBookmarks !== bookmarks.length > 0)
+            this._updateMounts();
     }
 
     _addMount(kind, mount) {

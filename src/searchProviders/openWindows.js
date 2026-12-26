@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 
 import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
@@ -76,7 +77,8 @@ export const OpenWindowSearchProvider = class {
 
     activateResult(winId, _terms) {
         const window = this._getAppWindow(winId)?.window;
-        if (window)
+        // The window may have been closed since the search.
+        if (window && getWindows(null).includes(window))
             Main.activateWindow(window);
     }
 

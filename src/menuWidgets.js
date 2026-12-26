@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import AccountsService from 'gi://AccountsService';
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
@@ -24,6 +25,7 @@ import * as Util from 'resource:///org/gnome/shell/misc/util.js';
 import {AppContextMenu} from './appMenu.js';
 import {ArcMenuManager} from './arcmenuManager.js';
 import * as Constants from './constants.js';
+import {getFilePath} from './fileNames.js';
 import {DragLocation, IconGrid} from './iconGrid.js';
 import * as Utils from './utils.js';
 
@@ -477,6 +479,12 @@ export class BaseMenuItem extends St.BoxLayout {
     }
 
     _onDestroy() {
+        // Keyboard navigation and a pending tooltip must not use a destroyed
+        // item, such as an unpinned app or an ejected device.
+        if (this._menuLayout?.activeMenuItem === this)
+            this._menuLayout.activeMenuItem = null;
+        this._menuButton?.cancelTooltip(this);
+
         this.contextMenu = null;
         this.isDestroyed = true;
         this._menuButton = null;
@@ -678,6 +686,10 @@ export class Tooltip extends St.Label {
         this._useTooltips = ArcMenuManager.settings.get_boolean('show-tooltips');
     }
 
+    get enabled() {
+        return this._useTooltips;
+    }
+
     _setTooltipText(titleLabel, description, displayType) {
         let isEllipsized, titleText;
         if (titleLabel instanceof St.Label) {
@@ -693,7 +705,10 @@ export class Tooltip extends St.Label {
 
         if (displayType !== Constants.DisplayType.BUTTON) {
             if (isEllipsized && description) {
-                const text = `<b>${titleText}</b>\n${description}`;
+                // Names and descriptions come from files, windows and other
+                // programs: escape them so they are shown as written.
+                const title = GLib.markup_escape_text(titleText, -1);
+                const text = `<b>${title}</b>\n${GLib.markup_escape_text(description, -1)}`;
                 this.clutter_text.set_markup(text);
             } else if (isEllipsized && !description) {
                 this.text = titleText ?? '';
@@ -759,9 +774,7 @@ export class Tooltip extends St.Label {
     }
 
     hide(instantHide) {
-        if (!this._useTooltips)
-            return;
-
+        // Also with tooltips turned off: a pending one and its source go.
         this._menuButton.clearTooltipShowingId();
         this.sourceActor?.disconnectObject(this);
         this.sourceActor = null;
@@ -1348,10 +1361,11 @@ export class ShortcutMenuItem extends BaseMenuItem {
         if (!this._app)
             this._app = this._menuLayout.appSys.lookup_app(this._command);
 
+        // Only the icon's name is needed; creating the icon actor is not.
         if (this._app && !this.iconName) {
-            const appIcon = this._app.create_icon_texture(Constants.IconSizes.MEDIUM);
-            if (appIcon instanceof St.Icon)
-                this.iconName = appIcon.gicon.to_string();
+            const iconName = this._app.get_icon()?.to_string();
+            if (iconName)
+                this.iconName = iconName;
         }
 
         if (!name && this._app)
@@ -1365,7 +1379,8 @@ export class ShortcutMenuItem extends BaseMenuItem {
         this._updateIcon();
 
         this.label = new St.Label({
-            text: _(name),
+            // gettext returns the catalogue's header for an empty text
+            text: name ? _(name) : this._command,
             y_expand: true,
             y_align: Clutter.ActorAlign.CENTER,
         });
@@ -1822,6 +1837,8 @@ export class DraggableMenuItem extends BaseMenuItem {
     }
 
     _onDragEnd() {
+        // A move still queued would change the grid after the order is saved.
+        this._removeDelayedMove();
         if (this._dragMonitor) {
             DND.removeDragMonitor(this._dragMonitor);
             this._dragMonitor = null;
@@ -1850,7 +1867,7 @@ export class DraggableMenuItem extends BaseMenuItem {
         });
     }
 
-    _setHoveringByDnd(hovering) {
+    _setHoveringByDnd(hovering, source = null) {
         if (this._otherIconIsHovering === hovering)
             return;
 
@@ -1861,6 +1878,13 @@ export class DraggableMenuItem extends BaseMenuItem {
                 dragMotion: this._onHoveringDragMotion.bind(this),
             };
             DND.addDragMonitor(this._hoveringDragMonitor);
+
+            // Esc ends a drag without another motion or a drop. Other
+            // draggables end it only after their snap-back animation.
+            this._hoveringDraggable = source?._draggable ?? null;
+            this._hoveringDraggable?.connectObject(
+                'drag-cancelled', () => this._setHoveringByDnd(false),
+                'drag-end', () => this._setHoveringByDnd(false), this);
 
             if (this._folderPreviewId > 0)
                 return;
@@ -1873,6 +1897,8 @@ export class DraggableMenuItem extends BaseMenuItem {
                     return GLib.SOURCE_REMOVE;
                 });
         } else {
+            this._hoveringDraggable?.disconnectObject(this);
+            this._hoveringDraggable = null;
             DND.removeDragMonitor(this._hoveringDragMonitor);
             if (this._folderPreviewId > 0) {
                 GLib.source_remove(this._folderPreviewId);
@@ -1918,7 +1944,7 @@ export class DraggableMenuItem extends BaseMenuItem {
             return DND.DragMotionResult.CONTINUE;
         }
 
-        this._setHoveringByDnd(true);
+        this._setHoveringByDnd(true, source);
 
         return DND.DragMotionResult.MOVE_DROP;
     }
@@ -1961,6 +1987,8 @@ export class DraggableMenuItem extends BaseMenuItem {
         if (this._draggable && ShellVersion < 49)
             this._draggable.fakeRelease();
 
+        this._hoveringDraggable?.disconnectObject(this);
+        this._hoveringDraggable = null;
         DND.removeDragMonitor(this._hoveringDragMonitor);
 
         if (this._dragMonitor) {
@@ -1971,6 +1999,7 @@ export class DraggableMenuItem extends BaseMenuItem {
 
     _onDestroy() {
         this.cancelActions();
+        this._removeDelayedMove();
         this._draggable = null;
         super._onDestroy();
 
@@ -2165,10 +2194,13 @@ export class PinnedAppsFolderMenuItem extends DraggableMenuItem {
         if (newFolderName.length === 0 || newFolderName === folderName)
             return;
 
+        // The grid leaves out pinned apps that are not installed, so a grid
+        // position is not an index into the saved list.
         const pinnedAppsList = ArcMenuManager.settings.get_value('pinned-apps').deepUnpack();
-        const parent = this.get_parent();
-        const index = parent.getItemPosition(this);
-        pinnedAppsList[index].name = newFolderName;
+        const folderEntry = pinnedAppsList.find(entry => entry.id === this._command);
+        if (!folderEntry)
+            return;
+        folderEntry.name = newFolderName;
         ArcMenuManager.settings.set_value('pinned-apps', new GLib.Variant('aa{ss}', pinnedAppsList));
     }
 
@@ -2217,9 +2249,9 @@ export class PinnedAppsFolderMenuItem extends DraggableMenuItem {
             pinnedAppsMenuItem.folderId = this._command;
 
             pinnedAppsMenuItem.connectObject('pinned-apps-changed', (_self, pinnedAppsList) => {
-                const array = [];
-                for (let j = 0; j < pinnedAppsList.length; j++)
-                    array.push(pinnedAppsList[j].pinnedAppData);
+                const saved = this.folderSettings.get_value('pinned-apps').deepUnpack();
+                const shown = pinnedAppsList.map(item => item.pinnedAppData);
+                const array = Utils.mergePinnedApps(saved, shown);
 
                 this.folderSettings.set_value('pinned-apps', new GLib.Variant('aa{ss}', array));
             }, this);
@@ -2325,17 +2357,17 @@ export class PinnedAppsFolderMenuItem extends DraggableMenuItem {
         source.dragDropAccepted = true;
         source.cancelActions();
 
-        const parent = this.get_parent();
-        const layoutManager = parent.layout_manager;
-        const pinnedAppsList = ArcMenuManager.settings.get_value('pinned-apps').deepUnpack();
-        const index = layoutManager.getItemPosition(source);
-        pinnedAppsList.splice(index, 1);
-        ArcMenuManager.settings.set_value('pinned-apps', new GLib.Variant('aa{ss}', pinnedAppsList));
-
-        // add to folder pinned app list
+        // Add to the folder's list before removing from the main list: an
+        // interruption between the two writes must not lose the app.
         const folderPinnedAppsList = this.folderSettings.get_value('pinned-apps').deepUnpack();
         folderPinnedAppsList.push(sourceData);
-        return this.folderSettings.set_value('pinned-apps', new GLib.Variant('aa{ss}', folderPinnedAppsList));
+        this.folderSettings.set_value('pinned-apps', new GLib.Variant('aa{ss}', folderPinnedAppsList));
+
+        const pinnedAppsList = ArcMenuManager.settings.get_value('pinned-apps').deepUnpack();
+        const index = pinnedAppsList.findIndex(entry => entry.id === sourceData.id);
+        if (index !== -1)
+            pinnedAppsList.splice(index, 1);
+        return ArcMenuManager.settings.set_value('pinned-apps', new GLib.Variant('aa{ss}', pinnedAppsList));
     }
 
     _canAccept(source) {
@@ -2433,19 +2465,18 @@ export class PinnedAppsMenuItem extends DraggableMenuItem {
         if (this._iconString === Constants.ShortcutCommands.ARCMENU_ICON || this._iconString.includes(Constants.ArcMenuLogoSymbolic))
             this._iconString = `${Constants.RESOURCE_PATH}/emblems/${Constants.ArcMenuLogoSymbolic}.svg`;
 
+        // Only the icon's name is needed; creating the icon actor is not.
+        // An application without an icon gets the Shell's fallback.
         if (this._app && this._iconString === '') {
-            const appIcon = this._app.create_icon_texture(Constants.IconSizes.MEDIUM);
-            if (appIcon instanceof St.Icon) {
-                this._iconString = appIcon.gicon ? appIcon.gicon.to_string() : appIcon.fallback_icon_name;
-                if (!this._iconString)
-                    this._iconString = '';
-            }
+            const gicon = this._app.get_icon();
+            this._iconString = (gicon ? gicon.to_string() : 'application-x-executable') ?? '';
         }
 
         if (this._app && !this._name)
             this._name = Utils.getAppDisplayName(this._app);
 
-        this.label.text = _(this._name);
+        // gettext returns the catalogue's header for an empty text
+        this.label.text = this._name ? _(this._name) : this._command;
         this._updateIcon();
         this.setShouldShow();
     }
@@ -2533,9 +2564,6 @@ export class PinnedAppsMenuItem extends DraggableMenuItem {
         const folderPinnedAppsList = [this.pinnedAppData, source.pinnedAppData];
         folderSettings.set_value('pinned-apps', new GLib.Variant('aa{ss}', folderPinnedAppsList));
 
-        const parent = this.get_parent();
-        const layoutManager = parent.layout_manager;
-
         source.cancelActions();
 
         source.dragDropAccepted = true;
@@ -2555,10 +2583,17 @@ export class PinnedAppsMenuItem extends DraggableMenuItem {
         if (!folderName)
             folderName = _('Unnamed Folder');
 
-        let index = layoutManager.getItemPosition(this);
-        pinnedAppsList.splice(index, 1, {'id': folderId, 'name': folderName, 'isFolder': 'true'});
-        index = layoutManager.getItemPosition(source);
-        pinnedAppsList.splice(index, 1);
+        // The grid leaves out pinned apps that are not installed, so a grid
+        // position is not an index into the saved list.
+        const folderEntry = {'id': folderId, 'name': folderName, 'isFolder': 'true'};
+        const targetIndex = pinnedAppsList.findIndex(entry => entry.id === this.pinnedAppData.id);
+        if (targetIndex !== -1)
+            pinnedAppsList.splice(targetIndex, 1, folderEntry);
+        else
+            pinnedAppsList.push(folderEntry);
+        const sourceIndex = pinnedAppsList.findIndex(entry => entry.id === source.pinnedAppData.id);
+        if (sourceIndex !== -1)
+            pinnedAppsList.splice(sourceIndex, 1);
 
         return ArcMenuManager.settings.set_value('pinned-apps', new GLib.Variant('aa{ss}', pinnedAppsList));
     }
@@ -2599,10 +2634,10 @@ export class ApplicationMenuItem extends BaseMenuItem {
         this.isSearchResult = !!Object.keys(this.metaInfo).length;
 
         if (this._app) {
-            const showRecentApps = ArcMenuManager.settings.get_boolean('show-recently-installed-apps');
+            const showRecentApps = Utils.getSettingValue('show-recently-installed-apps');
             if (showRecentApps) {
-                const recentApps = ArcMenuManager.settings.get_strv('recently-installed-apps');
-                this.isRecentlyInstalled = recentApps.some(appIter => appIter === this._app.get_id());
+                const recentApps = Utils.getSettingValue('recently-installed-apps');
+                this.isRecentlyInstalled = recentApps.includes(this._app.get_id());
             }
         }
 
@@ -2623,9 +2658,9 @@ export class ApplicationMenuItem extends BaseMenuItem {
         });
         this.description = this._app ? this._app.get_description() : this.metaInfo['description'];
 
-        const showSearchDescriptions = ArcMenuManager.settings.get_boolean('show-search-result-details') &&
+        const showSearchDescriptions = Utils.getSettingValue('show-search-result-details') &&
                                        this.isSearchResult;
-        const showAppDescriptions = ArcMenuManager.settings.get_boolean('apps-show-extra-details') &&
+        const showAppDescriptions = Utils.getSettingValue('apps-show-extra-details') &&
                                     !this.isSearchResult;
         const isCalculatorProvider = this.metaInfo['provider-id'] === 'org.gnome.Calculator.desktop';
 
@@ -2684,7 +2719,7 @@ export class ApplicationMenuItem extends BaseMenuItem {
         let iconSizeSetting, defaultIconSize;
         switch (this._displayType) {
         case Constants.DisplayType.LIST:
-            iconSizeSetting = ArcMenuManager.settings.get_int('icon-size-apps');
+            iconSizeSetting = Utils.getSettingValue('icon-size-apps');
             if (this.isContainedInCategory || this.isSearchResult)
                 defaultIconSize = this._menuLayout.iconSizeApps;
             else
@@ -2692,7 +2727,7 @@ export class ApplicationMenuItem extends BaseMenuItem {
             break;
         case Constants.DisplayType.GRID: {
             this._iconBin.x_align = Clutter.ActorAlign.CENTER;
-            const iconSizeData = ArcMenuManager.settings.get_value('icon-size-grid').deepUnpack();
+            const iconSizeData = Utils.getSettingValue('icon-size-grid');
             iconSizeSetting = iconSizeData.size;
             defaultIconSize = this._menuLayout.iconSizeGrid.size;
             Utils.updateGridIconSize(this);
@@ -2724,6 +2759,25 @@ export class ApplicationMenuItem extends BaseMenuItem {
             this._indicator.hide();
             this._menuLayout.setNewAppIndicator();
         }
+    }
+
+    /**
+     * Shows or hides the "New" badge for the current list of recently
+     * installed applications.
+     *
+     * @param {Set<string>} recentApps ids of the recently installed applications
+     * @returns {boolean} false if the item needs a badge it was built without
+     */
+    updateNewAppIndicator(recentApps) {
+        const isRecent = !!this._app && recentApps.has(this._app.get_id());
+        if (isRecent === !!this.isRecentlyInstalled)
+            return true;
+        if (isRecent && !this._indicator)
+            return false;
+
+        this.isRecentlyInstalled = isRecent;
+        this._indicator?.set_visible(isRecent);
+        return true;
     }
 
     popupContextMenu() {
@@ -2932,12 +2986,7 @@ export class FolderDialog extends BaseDialog {
     populateMenu(appList) {
         this.appList = appList;
 
-        this._grid.removeAllItems();
-
-        for (let i = 0; i < appList.length; i++) {
-            const item = appList[i];
-            this._grid.appendItem(item);
-        }
+        this._grid.setItems(appList);
         if (appList.length)
             this._setSizeForChildSize(appList[0]);
     }
@@ -3522,7 +3571,9 @@ export class PlaceMenuItem extends BaseMenuItem {
         });
         this.add_child(this.label);
 
-        if (this._displayType === Constants.DisplayType.BUTTON)
+        if (this._displayType === Constants.DisplayType.GRID)
+            Utils.convertToGridLayout(this);
+        else if (this._displayType === Constants.DisplayType.BUTTON)
             Utils.convertToButton(this);
 
         if (info.isRemovable()) {
@@ -3564,6 +3615,9 @@ export class PlaceMenuItem extends BaseMenuItem {
         case Constants.DisplayType.BUTTON:
             iconSizeSetting = 'icon-size-buttons';
             break;
+        case Constants.DisplayType.GRID:
+            iconSizeSetting = 'icon-size-grid';
+            break;
         }
         ArcMenuManager.settings.connectObject(`changed::${iconSizeSetting}`, () => this._updateIcon(), this);
 
@@ -3602,7 +3656,8 @@ export class PlaceMenuItem extends BaseMenuItem {
     }
 
     setAsRecentFile(recentFile, removeRecentFile) {
-        const parentPath = recentFile.get_parent()?.get_path();
+        const parent = recentFile.get_parent();
+        const parentPath = parent && getFilePath(parent);
         this.folderPath = parentPath;
         this.description = parentPath;
         this.fileUri = recentFile.get_uri();
@@ -3645,6 +3700,10 @@ export class PlaceMenuItem extends BaseMenuItem {
         if (this._displayType === Constants.DisplayType.BUTTON) {
             iconSizeSetting = ArcMenuManager.settings.get_int('icon-size-buttons');
             defaultIconSize = this._menuLayout.iconSizeButtons;
+        } else if (this._displayType === Constants.DisplayType.GRID) {
+            iconSizeSetting = ArcMenuManager.settings.get_value('icon-size-grid').deepUnpack().size;
+            defaultIconSize = this._menuLayout.iconSizeGrid.size;
+            Utils.updateGridIconSize(this);
         } else if (this.isContainedInCategory) {
             iconSizeSetting = ArcMenuManager.settings.get_int('icon-size-apps');
             defaultIconSize = this._menuLayout.iconSizeApps;
@@ -3861,10 +3920,9 @@ export class SearchEntry extends St.Entry {
             this._menuLayout.navigate_focus(navigateActor, nextDirection, false);
             return Clutter.EVENT_STOP;
         } else if (symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter) {
-            if (!this.isEmpty() && searchResult) {
-                searchResult.activate();
+            // The top result shown may still be the previous text's.
+            if (!this.isEmpty() && this.searchResults.activateDefault())
                 return Clutter.EVENT_STOP;
-            }
         }
 
         return Clutter.EVENT_PROPAGATE;
@@ -3958,13 +4016,35 @@ class ArcMenuWorldClocksWidget extends GWorldClocksWidget {
 export const WeatherWidget = GObject.registerClass(
 class ArcMenuWeatherWidget extends GWeatherWidget {
     _init(menuLayout) {
-        super._init();
+        const appSystem = Shell.AppSystem.get_default();
+
+        // The Shell's WeatherClient, made in super._init(), connects to the app
+        // system without keeping the handler ID and has no destroy(). That
+        // connection would keep every client alive; capture its ID, as
+        // WorldClocksWidget does, so it can be disconnected.
+        const originalConnect = appSystem.connect;
+        appSystem.connect = (signalName, callback) => {
+            const id = originalConnect.call(appSystem, signalName, callback);
+            if (signalName === 'installed-changed')
+                this._installedChangedId = id;
+            return id;
+        };
+
+        try {
+            super._init();
+        } finally {
+            appSystem.connect = originalConnect;
+        }
         this._menuLayout = menuLayout;
 
         this.connect('destroy', () => this._onDestroy());
     }
 
     _onDestroy() {
+        if (this._installedChangedId) {
+            Shell.AppSystem.get_default().disconnect(this._installedChangedId);
+            this._installedChangedId = null;
+        }
         this._weatherClient.disconnectAll();
         this._weatherClient = null;
         delete this._weatherClient;

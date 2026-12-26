@@ -1,3 +1,4 @@
+/* Modified by Tiago Santos since 2026-12-08 (see NOTICE). */
 .ArcMenuIconGrid {
     text-align: center;
     padding: 5px;
@@ -9,14 +10,34 @@
     border: 2px solid rgba(0, 0, 0, 0);
 }
 
+/* The rgba values are for GNOME 45 and 46, whose St has no accent color and
+   skips the declarations it cannot parse. */
 .ArcMenuIconGrid:drop {
     box-shadow: inset 0px 0px 0px 2px rgba(53, 132, 228, 0.8);
     background-color: rgba(53, 132, 228, 0.2);
+    box-shadow: inset 0px 0px 0px 2px st-transparentize(-st-accent-color, 0.2);
+    background-color: st-transparentize(-st-accent-color, 0.8);
 }
 
 .arcmenu-menu-item:drop {
     box-shadow: inset 0px 0px 0px 2px rgba(53, 132, 228, 0.8);
     background-color: rgba(53, 132, 228, 0.2);
+    box-shadow: inset 0px 0px 0px 2px st-transparentize(-st-accent-color, 0.2);
+    background-color: st-transparentize(-st-accent-color, 0.8);
+}
+
+/* System accent color for hovered, focused, selected and pressed items.
+   The custom theme stylesheet (override-menu-theme) is more specific and wins when enabled.
+   On GNOME 45 and 46 these declarations are skipped and the Shell theme applies. */
+.arcmenu-menu-item:hover, .arcmenu-menu-item:focus, .arcmenu-menu-item:selected, .arcmenu-menu-item:checked,
+.arcmenu-button:hover, .arcmenu-button:focus, .arcmenu-button:selected, .arcmenu-button:checked {
+    color: -st-accent-fg-color;
+    background-color: -st-accent-color;
+}
+
+.arcmenu-menu-item:active, .arcmenu-button:active {
+    color: -st-accent-fg-color;
+    background-color: st-darken(-st-accent-color, 8%);
 }
 
 .folder-header {

@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Modified by Tiago Santos since 2026-10-09 (see NOTICE). -->
 <schemalist gettext-domain="arcmenu">
   <enum id='org.gnome.shell.extensions.arcmenu.forcemenulocation'>
       <value value='0' nick='Off'/>
@@ -686,7 +687,7 @@
           {'id': 'firefox.desktop'}, 
           {'id': 'org.gnome.Nautilus.desktop'}, 
           {'id': 'org.gnome.Terminal.desktop'},
-          {'id': 'gnome-extensions prefs arcmenu@arcmenu.com', 'name': 'ArcMenu Settings', 'icon': 'ArcMenu_ArcMenuIcon'}
+          {'id': 'gnome-extensions prefs arcmenu@tiagosantosvdl.github.io', 'name': 'ArcMenu Settings', 'icon': 'ArcMenu_ArcMenuIcon'}
         ] 
       </default>
       <summary>Pinned Apps</summary>

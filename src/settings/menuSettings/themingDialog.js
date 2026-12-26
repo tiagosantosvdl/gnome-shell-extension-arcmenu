@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -80,32 +81,18 @@ class ArcMenuManageThemesDialog extends PW.DialogWindow {
                         const settingsFile = Gio.File.new_for_path(filename);
                         const [ok_, bytes] = settingsFile.load_contents(null);
 
-                        const themesJSON = JSON.parse(new TextDecoder().decode(bytes));
-
-                        const importedMenuThemes = [];
-
-                        for (const theme of themesJSON) {
-                            const menuTheme = [];
-                            menuTheme.push(theme['Name']);
-                            menuTheme.push(theme['Menu_Background_Color']);
-                            menuTheme.push(theme['Menu_Foreground_Color']);
-                            menuTheme.push(theme['Menu_Border_Color']);
-                            menuTheme.push(theme['Menu_Border_Width']);
-                            menuTheme.push(theme['Menu_Border_Radius']);
-                            menuTheme.push(theme['Menu_Font_Size']);
-                            menuTheme.push(theme['Menu_Separator_Color']);
-                            menuTheme.push(theme['Item_Hover_Background_Color']);
-                            menuTheme.push(theme['Item_Hover_Foreground_Color']);
-                            menuTheme.push(theme['Item_Active_Background_Color']);
-                            menuTheme.push(theme['Item_Active_Foreground_Color']);
-                            importedMenuThemes.push(menuTheme);
-                        }
+                        const {menuThemes: importedMenuThemes, skipped} =
+                            SettingsUtils.menuThemesFromJSON(new TextDecoder().decode(bytes));
+                        if (skipped)
+                            this.add_toast(new Adw.Toast({title: _('Incomplete themes were skipped'), timeout: 2}));
+                        if (!importedMenuThemes.length)
+                            return;
 
                         const dialog = new SaveLoadThemesPage(this._settings, this,
                             importedMenuThemes, SaveLoadType.LOAD);
                         this.push_subpage(dialog);
                         dialog.connect('response', (_w, response) => {
-                            let menuThemes = this._settings.get_value('menu-themes').deep_unpack();
+                            let menuThemes = SettingsUtils.getMenuThemes(this._settings);
                             const selectedThemesArray = dialog.selecetedThemesArray;
                             menuThemes = menuThemes.concat(selectedThemesArray);
                             this.pop_subpage();
@@ -129,7 +116,7 @@ class ArcMenuManageThemesDialog extends PW.DialogWindow {
             valign: Gtk.Align.CENTER,
         });
         saveButton.connect('clicked', () => {
-            const menuThemes = this._settings.get_value('menu-themes').deep_unpack();
+            const menuThemes = SettingsUtils.getMenuThemes(this._settings);
             const dialog = new SaveLoadThemesPage(this._settings, this, menuThemes, SaveLoadType.SAVE);
             this.push_subpage(dialog);
             dialog.connect('response', (_w, response) => {
@@ -147,7 +134,7 @@ class ArcMenuManageThemesDialog extends PW.DialogWindow {
                             const raw = file.replace(null, false, Gio.FileCreateFlags.NONE, null);
                             const out = Gio.BufferedOutputStream.new_sized(raw, 4096);
 
-                            const json = this.getMenuThemesJSON(selectedThemesArray);
+                            const json = SettingsUtils.menuThemesToJSON(selectedThemesArray);
 
                             out.write_all(json, null);
                             out.close(null);
@@ -166,40 +153,14 @@ class ArcMenuManageThemesDialog extends PW.DialogWindow {
         this.populateFrameRows();
     }
 
-    getMenuThemesJSON(menuThemes) {
-        /* Order of elements in a theme:
-        [Theme Name, menuBGColor, menuFGColor, menuBorderColor, menuBorderWidth, menuBorderRadius,
-          menuFontSize, menuSeparatorColor, itemHoverBGColor, itemHoverFGColor, itemActiveBGColor, itemActiveFGColor]*/
-
-        const menuThemeDict = [];
-        for (let i = 0; i < menuThemes.length; i++) {
-            menuThemeDict.push({
-                'Name': menuThemes[i][0],
-                'Menu_Background_Color': menuThemes[i][1],
-                'Menu_Foreground_Color': menuThemes[i][2],
-                'Menu_Border_Color': menuThemes[i][3],
-                'Menu_Border_Width': menuThemes[i][4],
-                'Menu_Border_Radius': menuThemes[i][5],
-                'Menu_Font_Size': menuThemes[i][6],
-                'Menu_Separator_Color': menuThemes[i][7],
-                'Item_Hover_Background_Color': menuThemes[i][8],
-                'Item_Hover_Foreground_Color': menuThemes[i][9],
-                'Item_Active_Background_Color': menuThemes[i][10],
-                'Item_Active_Foreground_Color': menuThemes[i][11],
-            });
-        }
-
-        return JSON.stringify(menuThemeDict, null, 2);
-    }
-
     populateFrameRows() {
-        const menuThemes = this._settings.get_value('menu-themes').deep_unpack();
+        const menuThemes = SettingsUtils.getMenuThemes(this._settings);
         for (let i = 0; i < menuThemes.length; i++) {
             const theme = menuThemes[i];
             const pixbuf = SettingsUtils.createThemePreviewPixbuf(theme[1], theme[2], theme[3], theme[8]);
 
             const row = new PW.DragRow({
-                title: theme[0],
+                title: GLib.markup_escape_text(theme[0], -1),
                 pixbuf,
                 icon_pixel_size: 42,
             });
@@ -223,7 +184,7 @@ class ArcMenuManageThemesDialog extends PW.DialogWindow {
                 dialog.connect('response', (_w, response) => {
                     if (response === Gtk.ResponseType.APPLY) {
                         theme.splice(0, 1, dialog.themeName);
-                        row.title = dialog.themeName;
+                        row.title = GLib.markup_escape_text(dialog.themeName, -1);
                         row.theme = theme;
                         this.saveSettings();
                         dialog.destroy();
@@ -349,7 +310,7 @@ const SaveLoadThemesPage = GObject.registerClass({
             const theme = this._themesArray[i];
             const pixbuf = SettingsUtils.createThemePreviewPixbuf(theme[1], theme[2], theme[3], theme[8]);
             const row = new Adw.ActionRow({
-                title: theme[0],
+                title: GLib.markup_escape_text(theme[0], -1),
             });
 
             const icon = new Gtk.Image({

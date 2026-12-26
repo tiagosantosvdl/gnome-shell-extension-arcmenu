@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
@@ -273,7 +274,7 @@ export class Layout extends BaseMenuLayout {
     displayPinnedApps() {
         this.activeCategoryName = _('Pinned');
 
-        super.displayPinnedApps();
+        super.displayPinnedApps([this.shortcutsBox]);
         const label = this._createLabelWithSeparator(this.activeCategoryName);
         this.applicationsBox.insert_child_at_index(label, 0);
 
@@ -300,14 +301,14 @@ export class Layout extends BaseMenuLayout {
     }
 
     displayCategoryAppList(appList, category) {
-        this._clearActorsFromBox();
+        this._clearActorsFromBox(null, [this.applicationsGrid]);
         this._displayAppList(appList, category, this.applicationsGrid);
     }
 
-    _clearActorsFromBox(box) {
+    _clearActorsFromBox(box, keepActors) {
         this._widgetBox.hide();
 
-        super._clearActorsFromBox(box);
+        super._clearActorsFromBox(box, keepActors);
     }
 
     _displayAppList(apps, category, grid) {
@@ -345,5 +346,13 @@ export class Layout extends BaseMenuLayout {
         }
 
         super._onDestroy();
+
+        // The shortcuts are only in the layout while the home screen is shown.
+        this.shortcutsBox.destroy();
+        for (const item of this.appShortcuts) {
+            if (!item.isDestroyed)
+                item.destroy();
+        }
+        this.appShortcuts = null;
     }
 }

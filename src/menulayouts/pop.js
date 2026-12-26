@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -209,7 +210,10 @@ export class Layout extends BaseMenuLayout {
             icon.refreshContents();
         });
 
-        if (!this.activeCategoryItem || this.activeCategoryItem?.appIds.length === 0)
+        // During a search no folder is active; showing one would clear the
+        // search text. Clearing the search shows the default folder.
+        const searching = !this.searchEntry.isEmpty();
+        if (!searching && (!this.activeCategoryItem || this.activeCategoryItem.appIds.length === 0))
             this.activateFolder();
 
         this.fadeOutNewFolder();
@@ -673,34 +677,21 @@ class BaseFolderItem extends MW.DraggableMenuItem {
             else if (position !== index)
                 this._moveItem(item, index);
         });
+
+        if (this.isActiveFolder && this._hasHeaders)
+            this._fillGrid();
+    }
+
+    // The headers take places in the grid: an item's index in the folder is not its index there.
+    get _hasHeaders() {
+        return !!this.home_folder && ArcMenuManager.settings.get_boolean('group-apps-alphabetically-grid-layouts');
     }
 
     displayMenuItems() {
-        this._menuLayout._clearActorsFromBox();
+        this._menuLayout._clearActorsFromBox(null, [this._grid]);
         this._menuLayout.searchEntry?.clearWithoutSearchChangeEvent();
-        this._grid.removeAllItems();
         this._menuLayout._setGridColumns(this._grid);
-        const groupAllAppsGridView = ArcMenuManager.settings.get_boolean('group-apps-alphabetically-grid-layouts');
-        let currentCharacter;
-
-        for (let i = 0; i < this._menuItems.length; i++) {
-            const item = this._menuItems[i];
-            const parent = item.get_parent();
-            if (parent)
-                parent.remove_child(item);
-
-            if (groupAllAppsGridView && this.home_folder) {
-                const appNameFirstChar = Utils.getAppDisplayName(item._app).charAt(0).toLowerCase();
-                if (currentCharacter !== appNameFirstChar) {
-                    currentCharacter = appNameFirstChar;
-
-                    const label = this._menuLayout._createLabelWithSeparator(currentCharacter.toUpperCase());
-                    this._grid.appendItem(label);
-                }
-            }
-
-            this._grid.appendItem(item);
-        }
+        this._fillGrid();
 
         if (this._menuLayout.applicationsBox && !this._menuLayout.applicationsBox.contains(this._grid))
             this._menuLayout.applicationsBox.add_child(this._grid);
@@ -708,17 +699,40 @@ class BaseFolderItem extends MW.DraggableMenuItem {
         this._menuLayout.activeMenuItem = this._menuItems[0];
     }
 
+    _fillGrid() {
+        const hasHeaders = this._hasHeaders;
+        let currentCharacter;
+
+        // The items, and the character of each header between them
+        const entries = [];
+        for (let i = 0; i < this._menuItems.length; i++) {
+            const item = this._menuItems[i];
+
+            if (hasHeaders) {
+                const appNameFirstChar = Utils.getAppDisplayName(item._app).charAt(0).toLowerCase();
+                if (currentCharacter !== appNameFirstChar) {
+                    currentCharacter = appNameFirstChar;
+
+                    entries.push(currentCharacter.toUpperCase());
+                }
+            }
+
+            entries.push(item);
+        }
+        this._menuLayout._setGridEntries(this._grid, entries);
+    }
+
     _addItem(item, position) {
         this._menuItemsMap.set(item._app.id, item);
 
-        if (this.isActiveFolder)
+        if (this.isActiveFolder && !this._hasHeaders)
             this._grid.addItem(item, position);
 
         this._menuItems.splice(position, 0, item);
     }
 
     _moveItem(item, newPosition) {
-        if (this.isActiveFolder)
+        if (this.isActiveFolder && !this._hasHeaders)
             this._grid.moveItem(item, newPosition);
 
         const oldIndex = this._menuItems.indexOf(item);
@@ -744,6 +758,15 @@ class BaseFolderItem extends MW.DraggableMenuItem {
     _onDestroy() {
         if (this._menuLayout.activeCategoryItem === this)
             this._menuLayout.setActiveCategory(null, false);
+
+        // Only the shown folder has its items in the grid; nothing else
+        // would destroy the items of the other folders.
+        for (const item of this._menuItems) {
+            if (!item.isDestroyed)
+                item.destroy();
+        }
+        this._menuItems = [];
+        this._menuItemsMap.clear();
 
         super._onDestroy();
     }
@@ -895,8 +918,7 @@ class GroupFolderItem extends BaseFolderItem {
 
         const settings = new Gio.Settings({schema_id: 'org.gnome.desktop.app-folders'});
         const folders = settings.get_strv('folder-children');
-        folders.splice(folders.indexOf(this.folder_id), 1);
-        settings.set_strv('folder-children', folders);
+        settings.set_strv('folder-children', folders.filter(id => id !== this.folder_id));
 
         this._deletingFolder = false;
     }
@@ -946,7 +968,7 @@ class GroupFolderItem extends BaseFolderItem {
 
     _createDeleteDialog() {
         this.contextMenu.close();
-        const dialog = new ModalDialog.ModalDialog();
+        const dialog = this._createDialog();
         const content = new Dialog.MessageDialogContent({
             title: _('Permanently delete %s folder?').format(this.folder_name),
         });
@@ -974,7 +996,7 @@ class GroupFolderItem extends BaseFolderItem {
 
     _createRenameDialog() {
         this.contextMenu.close();
-        const dialog = new ModalDialog.ModalDialog();
+        const dialog = this._createDialog();
         const content = new Dialog.MessageDialogContent({
             title: _('Rename %s folder').format(this.folder_name),
         });
@@ -1049,11 +1071,33 @@ class GroupFolderItem extends BaseFolderItem {
             if (!child.home_folder && !child.new_folder)
                 orderedFolders.push(child.folder_id);
         });
-        this._menuLayout._folderSettings.set_strv('folder-children', orderedFolders);
+
+        // Folders without installed apps are not shown. They keep their place,
+        // so that they come back when one of their apps is installed.
+        const folderSettings = this._menuLayout._folderSettings;
+        const savedFolders = [...new Set(folderSettings.get_strv('folder-children'))];
+        const shownFolders = orderedFolders.filter(id => savedFolders.includes(id));
+        const nextShown = shownFolders.values();
+        folderSettings.set_strv('folder-children',
+            savedFolders.map(id => shownFolders.includes(id) ? nextShown.next().value : id));
+    }
+
+    _createDialog() {
+        const dialog = new ModalDialog.ModalDialog();
+        // The dialog acts on this folder and must not outlive it.
+        this._dialog = dialog;
+        dialog.connect('destroy', () => {
+            if (this._dialog === dialog)
+                this._dialog = null;
+        });
+        return dialog;
     }
 
     _onDestroy() {
         this._folder = null;
+        // The menu is in Main.uiGroup and is not destroyed with its source actor.
+        this.contextMenu?.destroy();
+        this._dialog?.close();
 
         super._onDestroy();
     }

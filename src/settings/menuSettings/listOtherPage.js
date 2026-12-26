@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -6,6 +7,7 @@ import Gtk from 'gi://Gtk';
 
 import * as Constants from '../../constants.js';
 import * as PW from '../../prefsWidgets.js';
+import * as SettingsUtils from '../settingsUtils.js';
 import {SubPage} from './subPage.js';
 
 import {gettext as _} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
@@ -55,16 +57,20 @@ class ArcMenuListOtherPage extends SubPage {
         }
 
         this.restoreDefaults = () => {
-            this.frameRows.forEach(child => {
-                this._mainGroup.remove(child);
-            });
-            this.frameRows = [];
-
+            const settingNames = [this.settingString];
             if (this.powerDisplayStyleRow)
-                this.powerDisplayStyleRow.selected = 0;
+                settingNames.push('power-display-style');
 
-            this._addRowsToFrame(this._settings.get_default_value(this.settingString).deep_unpack());
-            this.saveSettings();
+            SettingsUtils.resetSettings(this._settings, settingNames, () => {
+                this.frameRows.forEach(child => {
+                    this._mainGroup.remove(child);
+                });
+                this.frameRows = [];
+                this._addRowsToFrame(this._settings.get_value(this.settingString).deep_unpack());
+
+                if (this.powerDisplayStyleRow)
+                    this.powerDisplayStyleRow.selected = this._settings.get_enum('power-display-style');
+            });
         };
     }
 

@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
 import Shell from 'gi://Shell';
@@ -341,30 +342,24 @@ export class Layout extends BaseMenuLayout {
         const labelRow = this._createLabelWithSeparator(_('Frequent Apps'));
         this.applicationsBox.add_child(labelRow);
 
-        const frequentAppsList = [];
-        for (let i = 0; i < mostUsed.length; i++) {
-            if (mostUsed[i] && mostUsed[i].get_app_info().should_show()) {
-                const item = new MW.ApplicationMenuItem(this, mostUsed[i], Constants.DisplayType.LIST);
-                frequentAppsList.push(item);
-            }
-        }
-        let activeMenuItemSet = false;
-        const maxApps = Math.min(8, frequentAppsList.length);
-        for (let i = 0; i < maxApps; i++) {
-            const item = frequentAppsList[i];
-            if (item.get_parent())
-                item.get_parent().remove_child(item);
+        const maxApps = 8;
+        let added = 0;
+        for (let i = 0; added < maxApps && i < mostUsed.length; i++) {
+            if (!mostUsed[i]?.get_app_info().should_show())
+                continue;
+
+            const item = new MW.ApplicationMenuItem(this, mostUsed[i], Constants.DisplayType.LIST);
             this.applicationsBox.add_child(item);
-            if (!activeMenuItemSet) {
-                activeMenuItemSet = true;
-                this.activeMenuItem = item;
-                this._firstFrequentApp = item;
-            }
+            // The items are made for this display.
+            this._trackTransientItem(item);
+            if (added === 0)
+                this.activeMenuItem = this._firstFrequentApp = item;
+            added++;
         }
     }
 
     displayAllApps() {
-        this._clearActorsFromBox();
+        this._clearActorsFromBox(null, [this.applicationsGrid]);
 
         if (ArcMenuManager.settings.get_boolean('windows-show-frequent-apps'))
             this.displayFrequentApps();
@@ -380,6 +375,8 @@ export class Layout extends BaseMenuLayout {
         });
         this.display_type = Constants.DisplayType.LIST;
         this._displayAppList(appList, Constants.CategoryType.ALL_PROGRAMS, this.applicationsGrid);
+        // The frequent apps come first.
+        this.applicationsBox.set_child_above_sibling(this.applicationsGrid, null);
 
         if (this._firstFrequentApp)
             this.activeMenuItem = this._firstFrequentApp;
@@ -392,13 +389,13 @@ export class Layout extends BaseMenuLayout {
         super.loadCategories();
     }
 
-    _clearActorsFromBox(box) {
-        super._clearActorsFromBox(box);
+    _clearActorsFromBox(box, keepActors) {
+        super._clearActorsFromBox(box, keepActors);
         this.activeCategoryType = Constants.CategoryType.HOME_SCREEN;
     }
 
     displayPinnedApps() {
-        super._clearActorsFromBox(this.pinnedAppsBox);
+        super._clearActorsFromBox(this.pinnedAppsBox, [this._pinnedAppsGrid]);
 
         const pinnedApps = ArcMenuManager.settings.get_value('pinned-apps').deepUnpack();
 
@@ -424,12 +421,21 @@ export class Layout extends BaseMenuLayout {
 
         this._pinnedAppsGrid.setColumns(columns);
 
-        if (!this.pinnedAppsBox.contains(this._pinnedAppsGrid))
+        if (this.pinnedAppsBox.contains(this._pinnedAppsGrid))
+            this.pinnedAppsBox.set_child_above_sibling(this._pinnedAppsGrid, label);
+        else
             this.pinnedAppsBox.add_child(this._pinnedAppsGrid);
+        this._pinnedAppsGrid.skipEasing();
     }
 
     _onDestroy() {
         super._onDestroy();
+        // The menu is in Main.uiGroup and is not destroyed with the layout.
+        this.extrasMenu?.destroy();
+        this.extrasMenu = null;
+        // These are outside the layout while there are no pinned apps.
+        this.pinnedAppsVerticalSeparator.destroy();
+        this.pinnedAppsScrollBox.destroy();
         this._dummyCursor.destroy();
         this._dummyCursor = null;
     }

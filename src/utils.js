@@ -1,7 +1,9 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 /* eslint-disable jsdoc/require-jsdoc */
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -95,11 +97,34 @@ export function activateHibernateOrSleep(powerType) {
     });
 }
 
+/**
+ * The saved pinned apps in the order the user arranged them. The grid leaves
+ * out apps that are not installed; their entries keep their place.
+ *
+ * @param {object[]} saved the saved 'pinned-apps' entries
+ * @param {object[]} shown the entries of the grid items, in grid order
+ * @returns {object[]} the entries to save
+ */
+export function mergePinnedApps(saved, shown) {
+    const shownIds = new Set(shown.map(entry => entry.id));
+    const remaining = [...shown];
+    const merged = [];
+    for (const entry of saved) {
+        if (!shownIds.has(entry.id))
+            merged.push(entry);
+        else if (remaining.length > 0)
+            merged.push(remaining.shift());
+    }
+    return merged.concat(remaining);
+}
+
 export function canHibernateOrSleep(callName, asyncCallback) {
     const loginManager = getLoginManager();
 
-    if (!loginManager._proxy)
+    if (!loginManager._proxy) {
         asyncCallback(false);
+        return;
+    }
 
     loginManager._proxy.call(callName, null, Gio.DBusCallFlags.NONE, -1, null, (proxy, asyncResult) => {
         let result, error;
@@ -115,6 +140,58 @@ export function canHibernateOrSleep(callName, asyncCallback) {
         else
             asyncCallback(result[0] === 'yes');
     });
+}
+
+// Unpacked values of ArcMenu's settings, read once and dropped when their key
+// changes. Building a menu reads the same keys for every application item.
+const settingValues = new Map();
+
+/**
+ * Returns the unpacked value of one of ArcMenu's settings from a cache that
+ * `filterUnchangedSettings()` keeps current. Callers must not modify the value.
+ *
+ * @param {string} key the settings key
+ * @returns {*} the unpacked value
+ */
+export function getSettingValue(key) {
+    if (!settingValues.has(key))
+        settingValues.set(key, ArcMenuManager.settings.get_value(key).deepUnpack());
+    return settingValues.get(key);
+}
+
+/**
+ * Drops every cached settings value.
+ */
+export function clearSettingValues() {
+    settingValues.clear();
+}
+
+/**
+ * Stops a `changed` notification whose key still has the value it had, and
+ * drops the cached value of a key that changed. A `dconf update` or a settings
+ * import notifies every key; without this filter each handler would rebuild
+ * menus, icons and the custom stylesheet. Connect it before any other handler
+ * of `settings`: GObject runs handlers in the order they were connected, and
+ * stopping the emission skips the rest.
+ *
+ * @param {Gio.Settings} settings ArcMenu's settings
+ * @param {object} owner the object to connect the handler with
+ */
+export function filterUnchangedSettings(settings, owner) {
+    const values = new Map();
+    for (const key of settings.settings_schema.list_keys())
+        values.set(key, settings.get_value(key));
+    clearSettingValues();
+
+    settings.connectObject('changed', (_settings, key) => {
+        const value = settings.get_value(key);
+        if (values.get(key)?.equal(value)) {
+            GObject.signal_stop_emission_by_name(settings, `changed::${key}`);
+            return;
+        }
+        values.set(key, value);
+        settingValues.delete(key);
+    }, owner);
 }
 
 /**
@@ -151,8 +228,10 @@ export class Debouncer {
 
         const timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._delay, () => {
             const idleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-                callback();
+                // First, so that the callback can schedule itself again or
+                // destroy the debouncer.
                 this._idles.delete(id);
+                callback();
                 return GLib.SOURCE_REMOVE;
             });
             this._idles.set(id, idleId);
@@ -206,10 +285,9 @@ export function convertToButton(item) {
 
 export function updateGridIconSize(item) {
     const menuLayout = item._menuLayout;
-    const {settings} = ArcMenuManager;
 
     let width, height;
-    const iconSizeSetting = settings.get_value('icon-size-grid').deepUnpack();
+    const iconSizeSetting = getSettingValue('icon-size-grid');
     const defaultIconSize = menuLayout.iconSizeGrid;
     if (iconSizeSetting.size === Constants.IconSizes.DEFAULT) {
         width = defaultIconSize.width;
@@ -223,7 +301,6 @@ export function updateGridIconSize(item) {
 
 export function convertToGridLayout(item) {
     const icon = item._iconBin;
-    const {settings} = ArcMenuManager;
 
     updateGridIconSize(item);
 
@@ -249,7 +326,7 @@ export function convertToGridLayout(item) {
         });
     }
 
-    if (!settings.get_boolean('multi-lined-labels'))
+    if (!getSettingValue('multi-lined-labels'))
         return;
 
     icon?.set({
@@ -268,6 +345,25 @@ export function convertToGridLayout(item) {
 export function getIconSize(iconSizeSetting, defaultIconSize) {
     const isDefault = iconSizeSetting === Constants.IconSizes.DEFAULT;
     return isDefault ? defaultIconSize : iconSizeSetting;
+}
+
+// Menu layouts share one icon theme: loading a theme takes several
+// milliseconds. A new one is made when the user changes the icon theme.
+let sharedIconTheme = null;
+let sharedIconThemeName = null;
+
+export function getIconTheme() {
+    const themeName = St.Settings.get().gtk_icon_theme;
+    if (!sharedIconTheme || themeName !== sharedIconThemeName) {
+        sharedIconTheme = new St.IconTheme();
+        sharedIconThemeName = themeName;
+    }
+    return sharedIconTheme;
+}
+
+export function releaseIconTheme() {
+    sharedIconTheme = null;
+    sharedIconThemeName = null;
 }
 
 export function getCategoryDetails(iconTheme, currentCategory) {
@@ -416,10 +512,11 @@ export function getAppDisplayName(app) {
     if (!app)
         return '';
 
-    const showGenericNames = ArcMenuManager.settings.get_boolean('apps-show-generic-names');
+    const showGenericNames = getSettingValue('apps-show-generic-names');
 
     if (showGenericNames) {
-        const appInfo = app.get_app_info();
+        // Category lists also hold sub-directories, which have no app info.
+        const appInfo = app.get_app_info?.();
         if (appInfo) {
             const genericName = appInfo.get_generic_name();
             if (genericName && genericName.length > 0)
@@ -428,6 +525,19 @@ export function getAppDisplayName(app) {
     }
 
     return app.get_name();
+}
+
+/**
+ * Sorts items by the display name of their application. Each name is looked
+ * up once instead of twice per comparison.
+ *
+ * @param {Array} items the items to sort in place
+ * @param {Function} getApp returns the application (or directory) of an item
+ * @returns {Array} the sorted items
+ */
+export function sortByAppDisplayName(items, getApp = item => item) {
+    const names = new Map(items.map(item => [item, getAppDisplayName(getApp(item))]));
+    return items.sort((a, b) => names.get(a).localeCompare(names.get(b)));
 }
 
 export function findBestFolderName(apps) {
@@ -536,6 +646,9 @@ export function addChildToParent(parent, child) {
 export const ExtensionState = {
     ACTIVE: 1,
     INACTIVE: 2,
+    ERROR: 3,
+    DEACTIVATING: 7,
+    ACTIVATING: 8,
 };
 
 /**

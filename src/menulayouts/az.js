@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
 import Shell from 'gi://Shell';
@@ -205,7 +206,8 @@ export class Layout extends BaseMenuLayout {
         if (mostUsed.length < 1)
             return;
 
-        for (let i = 0; i < mostUsed.length; i++) {
+        const maxItems = ArcMenuManager.settings.get_int('az-layout-max-frequent-apps');
+        for (let i = 0; this.frequentAppsList.length < maxItems && i < mostUsed.length; i++) {
             if (!mostUsed[i])
                 continue;
 
@@ -215,10 +217,6 @@ export class Layout extends BaseMenuLayout {
                 this.frequentAppsList.push(item);
             }
         }
-
-        const maxItems = ArcMenuManager.settings.get_int('az-layout-max-frequent-apps');
-        if (this.frequentAppsList.length > maxItems)
-            this.frequentAppsList.splice(maxItems);
     }
 
     setDefaultMenuView() {
@@ -238,6 +236,7 @@ export class Layout extends BaseMenuLayout {
     displayFrequentApps() {
         this.loadFrequentApps();
 
+        this._clearActorsFromBox(null, [this.applicationsGrid]);
         this._displayAppList(this.frequentAppsList, Constants.CategoryType.HOME_SCREEN, this.applicationsGrid);
         this.allAppsButton.visible = true;
     }

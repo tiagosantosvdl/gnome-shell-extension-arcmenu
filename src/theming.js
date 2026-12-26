@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-16 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
 import Gio from 'gi://Gio';
@@ -9,11 +10,22 @@ import {connectSettings, Debouncer} from './utils.js';
 Gio._promisify(Gio.File.prototype, 'replace_contents_bytes_async', 'replace_contents_finish');
 Gio._promisify(Gio.File.prototype, 'delete_async');
 
+// The stylesheet applies to the whole Shell and its colors come from settings
+// that a settings import can fill with anything. Accept color syntax only, so
+// a value cannot close the rule it is in and style other parts of the Shell.
+const CSS_COLOR = /^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]+|(?:rgba?|hsla?)\([0-9.,%\seE+-]*\))$/;
+
 export class CustomStylesheet {
     constructor(settings) {
         this._fileName = 'XXXXXX-arcmenu-stylesheet.css';
         this._settings = settings;
         this._stylesheet = null;
+        this._pendingWrite = null;
+        this._generation = 0;
+        // The rules the theme has loaded: '' when none, null while an update
+        // is in progress or after one failed.
+        this._appliedCss = null;
+        this._destroyed = false;
         this._debouncer = new Debouncer();
 
         this._create();
@@ -52,6 +64,9 @@ export class CustomStylesheet {
         this._unload();
 
         try {
+            // A write still in progress would re-create the file after the delete.
+            if (this._pendingWrite)
+                await this._pendingWrite.catch(() => {});
             if (this._stylesheet.query_exists(null))
                 await this._stylesheet.delete_async(GLib.PRIORITY_DEFAULT, null);
         } catch (e) {
@@ -61,8 +76,29 @@ export class CustomStylesheet {
         }
     }
 
-    destroy() {
-        this._delete();
+    // GNOME Shell is exiting and has destroyed its actors. Unloading the
+    // stylesheet would restyle the stage, and nothing waits for an asynchronous
+    // delete, so only remove the file.
+    _deleteOnShutdown() {
+        if (!this._stylesheet)
+            return;
+
+        try {
+            this._stylesheet.delete(null);
+        } catch (e) {
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                console.log(`ArcMenu - Error deleting custom stylesheet: ${e}`);
+        } finally {
+            this._stylesheet = null;
+        }
+    }
+
+    destroy(shellShutdown = false) {
+        this._destroyed = true;
+        if (shellShutdown)
+            this._deleteOnShutdown();
+        else
+            this._delete();
         this._debouncer.destroy();
         this._settings.disconnectObject(this);
         this._fileName = null;
@@ -71,6 +107,7 @@ export class CustomStylesheet {
     }
 
     _unload() {
+        this._appliedCss = null;
         if (!this._stylesheet)
             return;
 
@@ -84,19 +121,24 @@ export class CustomStylesheet {
             return;
         }
 
-        this._unload();
-
         const customThemeEnabled = this._settings.get_boolean('override-menu-theme');
         const [menuRise, menuRiseValue] = this._settings.get_value('menu-arrow-rise').deep_unpack();
-        const [buttonFG, buttonFGColor] = this._settings.get_value('menu-button-fg-color').deep_unpack();
-        const [buttonBG, buttonBGColor] = this._settings.get_value('menu-button-bg-color').deep_unpack();
-        const [buttonHoverBG, buttonHoverBGColor] = this._settings.get_value('menu-button-hover-bg-color').deep_unpack();
-        const [buttonHoverFG, buttonHoverFGColor] = this._settings.get_value('menu-button-hover-fg-color').deep_unpack();
-        const [buttonActiveBG, buttonActiveBGColor] = this._settings.get_value('menu-button-active-bg-color').deep_unpack();
-        const [buttonActiveFG, buttonActiveFGColor] = this._settings.get_value('menu-button-active-fg-color').deep_unpack();
+        const [buttonFG, buttonFGColorValue] = this._settings.get_value('menu-button-fg-color').deep_unpack();
+        const buttonFGColor = this._color('menu-button-fg-color', buttonFGColorValue);
+        const [buttonBG, buttonBGColorValue] = this._settings.get_value('menu-button-bg-color').deep_unpack();
+        const buttonBGColor = this._color('menu-button-bg-color', buttonBGColorValue);
+        const [buttonHoverBG, buttonHoverBGColorValue] = this._settings.get_value('menu-button-hover-bg-color').deep_unpack();
+        const buttonHoverBGColor = this._color('menu-button-hover-bg-color', buttonHoverBGColorValue);
+        const [buttonHoverFG, buttonHoverFGColorValue] = this._settings.get_value('menu-button-hover-fg-color').deep_unpack();
+        const buttonHoverFGColor = this._color('menu-button-hover-fg-color', buttonHoverFGColorValue);
+        const [buttonActiveBG, buttonActiveBGColorValue] = this._settings.get_value('menu-button-active-bg-color').deep_unpack();
+        const buttonActiveBGColor = this._color('menu-button-active-bg-color', buttonActiveBGColorValue);
+        const [buttonActiveFG, buttonActiveFGColorValue] = this._settings.get_value('menu-button-active-fg-color').deep_unpack();
+        const buttonActiveFGColor = this._color('menu-button-active-fg-color', buttonActiveFGColorValue);
         const [buttonRadius, buttonRadiusValue] = this._settings.get_value('menu-button-border-radius').deep_unpack();
         const [buttonWidth, buttonWidthValue] = this._settings.get_value('menu-button-border-width').deep_unpack();
-        const [buttonBorder, buttonBorderColor] = this._settings.get_value('menu-button-border-color').deep_unpack();
+        const [buttonBorder, buttonBorderColorValue] = this._settings.get_value('menu-button-border-color').deep_unpack();
+        const buttonBorderColor = this._color('menu-button-border-color', buttonBorderColorValue);
         const [searchBorder, searchBorderValue] = this._settings.get_value('search-entry-border-radius').deep_unpack();
 
         let css = '';
@@ -127,39 +169,63 @@ export class CustomStylesheet {
         if (customThemeEnabled)
             css += this._buildCustomCSS();
 
-        if (css.length === 0)
+        // Unloading and loading the stylesheet restyles the whole Shell; a
+        // settings change that leaves the rules as they are needs neither.
+        if (css === this._appliedCss)
             return;
 
+        // Only the newest update loads the stylesheet, also when it has
+        // nothing to write.
+        const generation = ++this._generation;
+        this._unload();
+
+        if (css.length === 0) {
+            this._appliedCss = '';
+            return;
+        }
+
+        let write;
         try {
             const bytes = new GLib.Bytes(css);
 
-            const [success, etag_] = await this._stylesheet.replace_contents_bytes_async(bytes, null, false,
-                Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+            // Writes run one after another, so an older write cannot land
+            // after a newer one or after the delete, which waits for the last.
+            const stylesheet = this._stylesheet;
+            const start = () => this._destroyed ? Promise.resolve([false])
+                : stylesheet.replace_contents_bytes_async(bytes, null, false,
+                    Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+            write = this._pendingWrite ? this._pendingWrite.catch(() => {}).then(start) : start();
+            this._pendingWrite = write;
+            // A failed write rejects; the promisified result holds only the etag.
+            await write;
 
-            if (!success) {
-                console.log('ArcMenu - Failed to replace contents of custom stylesheet.');
+            // Disabled while writing: the stylesheet must not be loaded again.
+            if (this._destroyed || generation !== this._generation)
                 return;
-            }
 
             const theme = St.ThemeContext.get_for_stage(global.stage).get_theme();
             theme.load_stylesheet(this._stylesheet);
+            this._appliedCss = css;
         } catch (e) {
             console.log(`ArcMenu - Error replacing contents of custom stylesheet: ${e}`);
+        } finally {
+            if (this._pendingWrite === write)
+                this._pendingWrite = null;
         }
     }
 
     _buildCustomCSS() {
-        const menuBGColor = this._settings.get_string('menu-background-color');
-        const menuFGColor = this._settings.get_string('menu-foreground-color');
-        const menuBorderColor = this._settings.get_string('menu-border-color');
+        const menuBGColor = this._color('menu-background-color', this._settings.get_string('menu-background-color'));
+        const menuFGColor = this._color('menu-foreground-color', this._settings.get_string('menu-foreground-color'));
+        const menuBorderColor = this._color('menu-border-color', this._settings.get_string('menu-border-color'));
         const menuBorderWidth = this._settings.get_int('menu-border-width');
         const menuBorderRadius = this._settings.get_int('menu-border-radius');
         const menuFontSize = this._settings.get_int('menu-font-size');
-        const menuSeparatorColor = this._settings.get_string('menu-separator-color');
-        const itemHoverBGColor = this._settings.get_string('menu-item-hover-bg-color');
-        const itemHoverFGColor = this._settings.get_string('menu-item-hover-fg-color');
-        const itemActiveBGColor = this._settings.get_string('menu-item-active-bg-color');
-        const itemActiveFGColor = this._settings.get_string('menu-item-active-fg-color');
+        const menuSeparatorColor = this._color('menu-separator-color', this._settings.get_string('menu-separator-color'));
+        const itemHoverBGColor = this._color('menu-item-hover-bg-color', this._settings.get_string('menu-item-hover-bg-color'));
+        const itemHoverFGColor = this._color('menu-item-hover-fg-color', this._settings.get_string('menu-item-hover-fg-color'));
+        const itemActiveBGColor = this._color('menu-item-active-bg-color', this._settings.get_string('menu-item-active-bg-color'));
+        const itemActiveFGColor = this._color('menu-item-active-fg-color', this._settings.get_string('menu-item-active-fg-color'));
 
         return `.arcmenu-menu{
             font-size: ${menuFontSize}pt;
@@ -247,6 +313,15 @@ export class CustomStylesheet {
         .arcmenu-menu .user-icon{
             border-color: ${this._adjustLuminance(menuFGColor, 0, .7)};
         }`;
+    }
+
+    _color(key, value) {
+        if (CSS_COLOR.test(value))
+            return value;
+
+        console.log(`ArcMenu - Ignoring invalid color in setting '${key}'.`);
+        const defaultValue = this._settings.get_default_value(key).deep_unpack();
+        return Array.isArray(defaultValue) ? defaultValue[1] : defaultValue;
     }
 
     _adjustLuminance(colorString, luminanceAdjustment, overrideAlpha = null) {

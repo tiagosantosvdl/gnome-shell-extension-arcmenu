@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import Gdk from 'gi://Gdk';
 import GdkPixbuf from 'gi://GdkPixbuf';
@@ -291,7 +292,7 @@ export const DragRow = GObject.registerClass({
         dragWidget.append(dragRow);
         dragWidget.drag_highlight_row(dragRow);
 
-        dragRow.title = _(this.title);
+        dragRow.title = this.title;
         dragRow.css_classes = this.css_classes;
         dragRow.icon.gicon = this.gicon;
 

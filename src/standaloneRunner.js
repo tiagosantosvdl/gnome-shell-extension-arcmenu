@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import GLib from 'gi://GLib';
@@ -105,14 +106,26 @@ export const StandaloneRunner = class ArcMenuStandaloneRunner {
             GLib.source_remove(this._tooltipShowingID);
             this._tooltipShowingID = null;
         }
+        this._tooltipSource = null;
+    }
+
+    // An item being destroyed must not get a tooltip later.
+    cancelTooltip(sourceActor) {
+        if (this._tooltipSource === sourceActor)
+            this.clearTooltipShowingId();
     }
 
     showTooltip(sourceActor, location, titleLabel, description, displayType) {
         this.clearTooltipShowingId();
+        if (!this._tooltip?.enabled)
+            return;
+
+        this._tooltipSource = sourceActor;
         this._tooltipShowingID = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 750, () => {
+            this._tooltipShowingID = null;
+            this._tooltipSource = null;
             this._tooltip.setTooltipData(sourceActor, location, titleLabel, description, displayType);
             this._tooltip.show();
-            this._tooltipShowingID = null;
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -153,8 +166,12 @@ export const StandaloneRunner = class ArcMenuStandaloneRunner {
         this._menuLayout?.loadPinnedApps();
     }
 
+    // Called when the menu opens; see MenuButton's setDefaultMenuView().
     setDefaultMenuView() {
-        this._menuLayout?.setDefaultMenuView();
+        if (this._menuLayout?.reloadQueued)
+            this._menuLayout.reloadApplications();
+        else
+            this._menuLayout?.setDefaultMenuView();
     }
 
     _onOpenStateChanged(menu, open) {

@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
 import Shell from 'gi://Shell';
@@ -351,16 +352,16 @@ export class Layout extends BaseMenuLayout {
     _displayPinnedAndFrequentApps() {
         this.displayPinnedApps();
 
-        this._frequentAppsBox?.destroy();
-        this._frequentAppsBox = new St.BoxLayout({...getOrientationProp(true)});
-
-        this.applicationsBox.insert_child_at_index(this._frequentAppsBox, 1);
+        const frequentAppsBox = new St.BoxLayout({...getOrientationProp(true)});
+        this.applicationsBox.insert_child_at_index(frequentAppsBox, 1);
+        // Made for this display, together with the items it holds.
+        this._trackTransientItem(frequentAppsBox);
 
         const mostUsed = Shell.AppUsage.get_default().get_most_used();
         if (mostUsed.length > 0) {
             const separator = new MW.ArcMenuSeparator(this, Constants.SeparatorStyle.MEDIUM,
                 Constants.SeparatorAlignment.HORIZONTAL);
-            this._frequentAppsBox.add_child(separator);
+            frequentAppsBox.add_child(separator);
         }
 
         const maxFrequentApps = ArcMenuManager.settings.get_int('arcmenu-layout-max-frequent-apps');
@@ -376,14 +377,14 @@ export class Layout extends BaseMenuLayout {
                 const isContainedInCategory = false;
                 const item = new MW.ApplicationMenuItem(this, app, Constants.DisplayType.LIST,
                     null, isContainedInCategory);
-                this._frequentAppsBox.add_child(item);
+                frequentAppsBox.add_child(item);
                 added++;
             }
         }
     }
 
     displayFrequentApps() {
-        this._clearActorsFromBox();
+        this._clearActorsFromBox(null, [this.applicationsGrid]);
 
         this.extraCategoriesLinksBox.visible = this.showExtraCategoriesLinksBox;
         this._viewAllAppsButton.show();
@@ -411,6 +412,9 @@ export class Layout extends BaseMenuLayout {
         }
 
         this._displayAppList(appList, Constants.CategoryType.HOME_SCREEN, this.applicationsGrid);
+        // The items are made for this display; register them once they are shown.
+        appList.forEach(item => this._trackTransientItem(item));
+        this._destroyDetachedTransientItems();
     }
 
     displayRecentFiles() {
@@ -420,10 +424,10 @@ export class Layout extends BaseMenuLayout {
         super.displayRecentFiles();
     }
 
-    _clearActorsFromBox(box) {
+    _clearActorsFromBox(box, keepActors) {
         // keep track of the previous category for the back button.
         this.previousCategoryType = this.activeCategoryType;
-        super._clearActorsFromBox(box);
+        super._clearActorsFromBox(box, keepActors);
     }
 
     _onSearchEntryChanged(searchEntry, searchString) {

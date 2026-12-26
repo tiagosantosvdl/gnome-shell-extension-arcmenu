@@ -1,15 +1,33 @@
-.PHONY: all clean extension potfile install prefs enable disable reset info show updatepo zip-file
+# Modified by Tiago Santos since 2026-10-09 (see NOTICE).
+.PHONY: all clean extension test potfile install prefs enable disable reset info show updatepo zip-file
 
 GETTEXT_DOMAIN = arcmenu
 NAME = ArcMenu
 RESOURCES_PATH = /org/gnome/shell/extensions/arcmenu
 SETTINGS_SCHEMA = org.gnome.shell.extensions.arcmenu
-UUID = arcmenu@arcmenu.com
+
+# Identity of the build. The source holds the public one.
+UUID_NAMESPACE = tiagosantosvdl.github.io
+PACKAGE = gnome-shell-extension-arcmenu-tiagosantosvdl
+PROJECT_URL = https://github.com/tiagosantosvdl/gnome-shell-extension-arcmenu
+RELEASE_URL = $(PROJECT_URL)/releases/tag/
+PACKAGE_FLAGS = --zip
+UUID = arcmenu@$(UUID_NAMESPACE)
+
+# Write the identity of the build into the built files.
+define SET_IDENTITY
+find $(1) -type f \( -name '*.js' -o -name '*.json' -o -name '*.ui' -o -name '*.xml' \) -exec sed -i \
+	-e 's|@tiagosantosvdl\.github\.io|@$(UUID_NAMESPACE)|g' \
+	-e 's|https://github\.com/tiagosantosvdl/gnome-shell-extension-arcmenu|$(PROJECT_URL)|g' {} +
+glib-compile-schemas --strict $(1)/schemas
+endef
 
 # Files and directories to build into extension.
 # src/* flattens the src directory to root.
 PACKAGE_FILES = \
 	LICENSE \
+	COPYING.GPL3 \
+	NOTICE \
 	metadata.json \
 	README.md \
 	RELEASENOTES.md \
@@ -84,7 +102,7 @@ _buildpo:
 	@echo "Updating po files..."
 	@for PO_FILE in po/*.po; do \
 		LANG=$$(basename "$$PO_FILE" .po); \
-		msgmerge --for-msgfmt --no-location -q $$PO_FILE ./po/$(GETTEXT_DOMAIN).pot > _po/$$LANG.po; \
+		msgmerge --for-msgfmt --no-location -q $$PO_FILE ./po/$(GETTEXT_DOMAIN).pot > _po/$$LANG.po || exit 1; \
 	done;
 	@echo "Done."
 
@@ -93,9 +111,13 @@ _compile-translations: _buildpo
 	@echo "Compiling translations..."
 	@for PO_FILE in _po/*.po; do \
 		LANG=$$(basename "$$PO_FILE" .po); \
-		msgfmt -c "$$PO_FILE" -o "po/$$LANG.mo"; \
+		msgfmt -c "$$PO_FILE" -o "po/$$LANG.mo" || exit 1; \
 	done;
 	@echo "Done."
+
+# At most 1 GB per process and 5 minutes; tests/js_test.py has its own, shorter limit.
+test:
+	prlimit --data=1073741824 timeout --kill-after=10 300 python3 -B -m unittest discover -s tests -p '*test.py'
 
 potfile:
 	@command -v xgettext >/dev/null 2>&1 || { echo "Error: xgettext not found. Install 'gettext' package."; exit 1; }
@@ -159,9 +181,20 @@ _build: all
 		lf=_build/locale/`basename $$MO_FILE .mo`; \
 		mkdir -p $$lf; \
 		mkdir -p $$lf/LC_MESSAGES; \
-		cp $$MO_FILE $$lf/LC_MESSAGES/$(GETTEXT_DOMAIN).mo; \
+		cp $$MO_FILE $$lf/LC_MESSAGES/$(GETTEXT_DOMAIN).mo || exit 1; \
 	done;
 	@if [ -n "$(COMMIT)" ]; then \
 		sed -i '/"version": .*,/a \  "commit": "$(COMMIT)",' _build/metadata.json; \
 	fi
+	$(call SET_IDENTITY,_build)
 	@echo "Done."
+
+# Debian package and checksums in dist/, without installing.
+.PHONY: release _build
+release: _build
+	python3 scripts/package-release.py --build-dir _build --uuid $(UUID) --package $(PACKAGE) \
+		--url $(PROJECT_URL) --release-url $(RELEASE_URL) $(PACKAGE_FLAGS)
+
+# Settings of a checkout that builds with another identity. Last, so that they win and
+# the default target stays the same.
+-include .gitlab/internal.mk

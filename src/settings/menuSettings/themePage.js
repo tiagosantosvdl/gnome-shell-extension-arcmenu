@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import Gdk from 'gi://Gdk';
 import Gio from 'gi://Gio';
@@ -20,20 +21,17 @@ class ArcMenuThemePage extends SubPage {
         const overrideThemeGroup = new Adw.PreferencesGroup();
         this.add(overrideThemeGroup);
 
+        const overrideMenuTheme = this._settings.get_boolean('override-menu-theme');
         const overrideThemeSwitch = new Gtk.Switch({
             valign: Gtk.Align.CENTER,
+            active: overrideMenuTheme,
         });
         overrideThemeSwitch.connect('notify::active', widget => {
-            if (widget.get_active()) {
-                menuThemesGroup.show();
-                menuGroup.show();
-                menuItemsGroup.show();
-            } else {
-                menuThemesGroup.hide();
-                menuGroup.hide();
-                menuItemsGroup.hide();
-            }
-            this._settings.set_boolean('override-menu-theme', widget.get_active());
+            const active = widget.get_active();
+            menuThemesGroup.visible = active;
+            menuGroup.visible = active;
+            menuItemsGroup.visible = active;
+            this._settings.set_boolean('override-menu-theme', active);
         });
         const overrideThemeRow = new Adw.ActionRow({
             title: _('Override Theme'),
@@ -45,6 +43,7 @@ class ArcMenuThemePage extends SubPage {
 
         const menuThemesGroup = new Adw.PreferencesGroup({
             title: _('Menu Themes'),
+            visible: overrideMenuTheme,
         });
         this.add(menuThemesGroup);
 
@@ -79,11 +78,8 @@ class ArcMenuThemePage extends SubPage {
             const image = box.get_child_at(0, 0);
             const label = box.get_child_at(1, 0);
 
-            const pixbuf = item.pixbuf;
-            const texture = Gdk.Texture.new_for_pixbuf(pixbuf);
-
             label.set_label(item.name);
-            image.set_paintable(texture);
+            image.set_paintable(item.pixbuf ? Gdk.Texture.new_for_pixbuf(item.pixbuf) : null);
         });
 
         const themeDropDown = new Gtk.DropDown({
@@ -92,29 +88,35 @@ class ArcMenuThemePage extends SubPage {
             valign: Gtk.Align.CENTER,
         });
 
+        // Shown and selected while the current values belong to no theme
+        const customItem = new ThemeListItem({name: _('Custom')});
+
+        // Selecting an entry applies its theme. Refilling the list and showing
+        // the matching entry also change the selection: they apply nothing.
+        let updatingList = false;
         themeDropDown.connect('notify::selected-item', widget => {
-            const index = widget.get_selected();
-            if (index < 0 || index === Gtk.INVALID_LIST_POSITION)
+            const theme = widget.get_selected_item()?.theme;
+            if (updatingList || !theme)
                 return;
 
-            const menuThemes = this._settings.get_value('menu-themes').deep_unpack();
-
-            menuBGColorRow.setColor(menuThemes[index][1]);
-            menuFGColorRow.setColor(menuThemes[index][2]);
-            menuBorderColorRow.setColor(menuThemes[index][3]);
-
-            menuBorderWidthRow.setValue(menuThemes[index][4]);
-            menuBorderRadiusRow.setValue(menuThemes[index][5]);
-            menuFontSizeRow.setValue(menuThemes[index][6]);
-
-            menuSeparatorColorRow.setColor(menuThemes[index][7]);
-            itemHoverBGColorRow.setColor(menuThemes[index][8]);
-            itemHoverFGColorRow.setColor(menuThemes[index][9]);
-            itemActiveBGColorRow.setColor(menuThemes[index][10]);
-            itemActiveFGColorRow.setColor(menuThemes[index][11]);
+            this._applyingTheme = true;
+            try {
+                themeRows.forEach((row, i) => row.setThemeValue(theme[i + 1]));
+            } finally {
+                this._applyingTheme = false;
+            }
 
             this.checkIfThemeMatch();
         });
+
+        const reloadThemes = () => {
+            updatingList = true;
+            themeList.remove_all();
+            this.createIconList(themeList);
+            updatingList = false;
+
+            this.checkIfThemeMatch();
+        };
         const menuThemesRow = new Adw.ActionRow({
             title: _('Current Theme'),
             activatable_widget: themeDropDown,
@@ -131,11 +133,8 @@ class ArcMenuThemePage extends SubPage {
             const manageThemesDialog = new ManageThemesDialog(this._settings, this);
             manageThemesDialog.show();
             manageThemesDialog.connect('response', (_w, response) => {
-                if (response === Gtk.ResponseType.APPLY) {
-                    themeList.remove_all();
-                    this.createIconList(themeList);
-                    this.checkIfThemeMatch();
-                }
+                if (response === Gtk.ResponseType.APPLY)
+                    reloadThemes();
             });
         });
         menuThemesRow.add_suffix(manageThemesButton);
@@ -153,19 +152,11 @@ class ArcMenuThemePage extends SubPage {
             saveThemeDialog.show();
             saveThemeDialog.connect('response', (_w, response) => {
                 if (response === Gtk.ResponseType.APPLY) {
-                    const menuThemes = this._settings.get_value('menu-themes').deep_unpack();
-                    const currentSettingsArray = [saveThemeDialog.themeName, menuBGColorRow.getColor(),
-                        menuFGColorRow.getColor(), menuBorderColorRow.getColor(),
-                        menuBorderWidthRow.getValue().toString(), menuBorderRadiusRow.getValue().toString(),
-                        menuFontSizeRow.getValue().toString(), menuSeparatorColorRow.getColor(),
-                        itemHoverBGColorRow.getColor(), itemHoverFGColorRow.getColor(),
-                        itemActiveBGColorRow.getColor(), itemActiveFGColorRow.getColor()];
-                    menuThemes.push(currentSettingsArray);
+                    const menuThemes = SettingsUtils.getMenuThemes(this._settings);
+                    menuThemes.push([saveThemeDialog.themeName, ...themeRows.map(row => row.getThemeValue())]);
                     this._settings.set_value('menu-themes', new GLib.Variant('aas', menuThemes));
 
-                    themeList.remove_all();
-                    this.createIconList(themeList);
-                    this.checkIfThemeMatch();
+                    reloadThemes();
 
                     saveThemeDialog.destroy();
                 }
@@ -176,6 +167,7 @@ class ArcMenuThemePage extends SubPage {
         const menuGroup = new Adw.PreferencesGroup({
             title: _('Menu Styling'),
             header_suffix: menuThemeSaveButton,
+            visible: overrideMenuTheme,
         });
         this.add(menuGroup);
 
@@ -202,6 +194,7 @@ class ArcMenuThemePage extends SubPage {
 
         const menuItemsGroup = new Adw.PreferencesGroup({
             title: _('Menu Items Styling'),
+            visible: overrideMenuTheme,
         });
         this.add(menuItemsGroup);
 
@@ -217,51 +210,40 @@ class ArcMenuThemePage extends SubPage {
         const itemActiveFGColorRow = this._createColorRow(`${_('Active')} ${_('Foreground Color')}`, 'menu-item-active-fg-color');
         menuItemsGroup.add(itemActiveFGColorRow);
 
-        const overrideMenuTheme = this._settings.get_boolean('override-menu-theme');
-        overrideThemeSwitch.set_active(overrideMenuTheme);
-        if (!overrideMenuTheme) {
-            menuThemesGroup.hide();
-            menuGroup.hide();
-            menuItemsGroup.hide();
-        }
+        // In the order of the values of a stored theme, after its name
+        const themeRows = [
+            menuBGColorRow, menuFGColorRow, menuBorderColorRow, menuBorderWidthRow, menuBorderRadiusRow,
+            menuFontSizeRow, menuSeparatorColorRow, itemHoverBGColorRow, itemHoverFGColorRow,
+            itemActiveBGColorRow, itemActiveFGColorRow,
+        ];
 
         this.checkIfThemeMatch = () => {
-            const currentSettingsArray = ['', menuBGColorRow.getColor(), menuFGColorRow.getColor(),
-                menuBorderColorRow.getColor(), menuBorderWidthRow.getValue().toString(),
-                menuBorderRadiusRow.getValue().toString(), menuFontSizeRow.getValue().toString(),
-                menuSeparatorColorRow.getColor(), itemHoverBGColorRow.getColor(), itemHoverFGColorRow.getColor(),
-                itemActiveBGColorRow.getColor(), itemActiveFGColorRow.getColor()];
+            if (this._applyingTheme)
+                return;
 
-            const menuThemes = this._settings.get_value('menu-themes').deep_unpack();
-            let index = 0;
-            let matchFound = false;
-            for (const theme of menuThemes) {
-                for (let i = 1; i < currentSettingsArray.length - 1; i++) {
-                    if (currentSettingsArray[i] !== theme[i]) {
-                        matchFound = false;
-                        break;
-                    }
-                    matchFound = true;
-                }
+            const items = [...Array(themeList.get_n_items()).keys()].map(i => themeList.get_item(i));
+            const customIndex = items.indexOf(customItem);
+            const themeIndex = items.findIndex(({theme}) => theme && themeRows.every((row, i) => {
+                return row.toThemeValue(theme[i + 1]) === row.getThemeValue();
+            }));
+            const matchFound = themeIndex >= 0;
 
-                if (matchFound) {
-                    themeDropDown.set_selected(index);
-                    menuThemeSaveButton.set_sensitive(false);
-                    break;
-                }
-                index++;
-            }
-            if (!matchFound) {
-                menuThemeSaveButton.set_sensitive(true);
-                themeDropDown.set_selected(Gtk.INVALID_LIST_POSITION);
-            }
+            updatingList = true;
+            if (!matchFound && customIndex < 0)
+                themeList.append(customItem);
+            themeDropDown.set_selected(matchFound ? themeIndex : themeList.get_n_items() - 1);
+            if (matchFound && customIndex >= 0)
+                themeList.remove(customIndex);
+            updatingList = false;
+
+            menuThemeSaveButton.set_sensitive(!matchFound);
         };
 
         this.checkIfThemeMatch();
     }
 
     createIconList(store) {
-        const menuThemes = this._settings.get_value('menu-themes').deep_unpack();
+        const menuThemes = SettingsUtils.getMenuThemes(this._settings);
         for (const theme of menuThemes) {
             const pixbuf = SettingsUtils.createThemePreviewPixbuf(theme[1], theme[2], theme[3], theme[8]);
 
@@ -269,6 +251,7 @@ class ArcMenuThemePage extends SubPage {
                 name: theme[0],
             });
             themeListItem.pixbuf = pixbuf;
+            themeListItem.theme = theme;
 
             store.append(themeListItem);
         }
@@ -290,12 +273,9 @@ class ArcMenuThemePage extends SubPage {
             activatable_widget: colorButton,
         });
         colorRow.add_suffix(colorButton);
-        colorRow.setColor = color => {
-            colorButton.set_rgba(SettingsUtils.parseRGBA(color));
-        };
-        colorRow.getColor = () => {
-            return colorButton.get_rgba().to_string();
-        };
+        colorRow.setThemeValue = color => colorButton.set_rgba(SettingsUtils.parseRGBA(color));
+        colorRow.getThemeValue = () => colorButton.get_rgba().to_string();
+        colorRow.toThemeValue = color => SettingsUtils.parseRGBA(color).to_string();
         return colorRow;
     }
 
@@ -322,12 +302,10 @@ class ArcMenuThemePage extends SubPage {
             activatable_widget: spinButton,
         });
         spinRow.add_suffix(spinButton);
-        spinRow.setValue = value => {
-            spinButton.set_value(value);
-        };
-        spinRow.getValue = () => {
-            return spinButton.get_value();
-        };
+        spinRow.setThemeValue = value => spinButton.set_value(value);
+        spinRow.getThemeValue = () => spinButton.get_value().toString();
+        // An imported theme can hold a number outside the range of the row
+        spinRow.toThemeValue = value => Math.min(Math.max(value, lower), upper).toString();
         return spinRow;
     }
 });

@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import Clutter from 'gi://Clutter';
@@ -11,10 +12,14 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {ArcMenuManager} from './arcmenuManager.js';
+import {getFileName} from './fileNames.js';
 import * as Utils from './utils.js';
 
-Gio._promisify(Gio._LocalFilePrototype, 'query_info_async', 'query_info_finish');
-Gio._promisify(Gio._LocalFilePrototype, 'set_attributes_async', 'set_attributes_finish');
+Gio._promisify(Gio.File.prototype, 'delete_async');
+Gio._promisify(Gio.File.prototype, 'load_contents_async');
+Gio._promisify(Gio.File.prototype, 'query_info_async');
+Gio._promisify(Gio.File.prototype, 'replace_contents_bytes_async', 'replace_contents_finish');
+Gio._promisify(Gio.File.prototype, 'set_attributes_async');
 
 const DESKTOP_ICONS_UUIDS = [
     'ding@rastersoft.com', 'gtk4-ding@smedius.gitlab.com',
@@ -63,51 +68,61 @@ class DesktopTarget extends EventEmitter {
         }
     }
 
-    getDesktopShortcutInfo(appInfo) {
+    /**
+     * @param {Gio.AppInfo} appInfo
+     * @returns {{sourceFile: Gio.File, desktopFile: Gio.File}|null} the app's file and its place on the desktop
+     */
+    _getShortcutFiles(appInfo) {
         const filename = appInfo.get_filename();
-        if (!filename)
-            return {error: true, exists: false, sourceFile: null, desktopFile: null};
-
         const desktopDir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP);
-        if (!desktopDir)
-            return {error: true, exists: false, sourceFile: null, desktopFile: null};
+        if (!filename || !desktopDir)
+            return null;
 
         const sourceFile = Gio.File.new_for_path(filename);
         const desktopFile = Gio.File.new_for_path(GLib.build_filenamev([desktopDir, sourceFile.get_basename()]));
-        const exists = desktopFile.query_exists(null);
+        return {sourceFile, desktopFile};
+    }
 
-        return {
-            error: false,
-            exists,
-            sourceFile,
-            desktopFile,
-        };
+    async hasDesktopShortcut(appInfo) {
+        const files = this._getShortcutFiles(appInfo);
+        if (!files)
+            return false;
+
+        try {
+            await files.desktopFile.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE,
+                GLib.PRIORITY_DEFAULT, null);
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     async createDesktopShortcut(appInfo) {
-        const {error, exists, sourceFile, desktopFile} = this.getDesktopShortcutInfo(appInfo);
-
-        if (exists || error)
+        const files = this._getShortcutFiles(appInfo);
+        if (!files || await this.hasDesktopShortcut(appInfo))
             return;
 
+        const {sourceFile, desktopFile} = files;
         try {
-            sourceFile.copy(desktopFile, Gio.FileCopyFlags.OVERWRITE, null, null);
+            const [contents] = await sourceFile.load_contents_async(null);
+            await desktopFile.replace_contents_bytes_async(new GLib.Bytes(contents), null, false,
+                Gio.FileCreateFlags.NONE, null);
             await this._markTrusted(desktopFile);
         } catch (e) {
             console.log(`Failed to copy to desktop: ${e.message}`);
         }
     }
 
-    deleteDesktopShortcut(appInfo) {
-        const {error, exists, desktopFile} = this.getDesktopShortcutInfo(appInfo);
-
-        if (!exists || error)
+    async deleteDesktopShortcut(appInfo) {
+        const files = this._getShortcutFiles(appInfo);
+        if (!files)
             return;
 
         try {
-            desktopFile.delete(null);
+            await files.desktopFile.delete_async(GLib.PRIORITY_DEFAULT, null);
         } catch (e) {
-            console.log(`Failed to delete shortcut: ${e.message}`);
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                console.log(`Failed to delete shortcut: ${e.message}`);
         }
     }
 
@@ -237,22 +252,18 @@ export const AppContextMenu = class ArcMenuAppContextMenu extends AppMenu {
         }
     }
 
-    _desktopShortcutAction() {
+    // Does what the item says.
+    async _desktopShortcutAction() {
         if (!this._app)
             return;
 
         const appInfo = this._app.get_app_info();
-        const {error, exists} = this._desktopTarget.getDesktopShortcutInfo(appInfo);
-
-        if (error)
-            return;
-
-        if (exists)
-            this._desktopTarget.deleteDesktopShortcut(appInfo);
-        else
-            this._desktopTarget.createDesktopShortcut(appInfo);
+        const action = this._isOnDesktop
+            ? this._desktopTarget.deleteDesktopShortcut(appInfo)
+            : this._desktopTarget.createDesktopShortcut(appInfo);
 
         this.close();
+        await action;
         this._updateDesktopShortcutItem();
     }
 
@@ -274,14 +285,16 @@ export const AppContextMenu = class ArcMenuAppContextMenu extends AppMenu {
         this._desktopTarget.destroy();
         this._disconnectSignals();
 
+        // The Shell's menu calls setApp(null) here, which updates the menu items once more.
+        super.destroy();
+
         this._desktopTarget = null;
+        this._desktopQuery = null;
         this._desktopShortcutItem = null;
         this._arcMenuPinnedItem = null;
         this._menuButton = null;
         this._isPinnedApp = null;
         this._menuLayout = null;
-
-        super.destroy();
     }
 
     closeMenus() {
@@ -327,20 +340,30 @@ export const AppContextMenu = class ArcMenuAppContextMenu extends AppMenu {
         this._updateNewWindowItem();
         this._updateFavoriteItem();
         this._updateGpuItem();
+        this._updateDetailsVisibility();
         this._updateArcMenuPinnedItem();
         this._updateDesktopShortcutItem();
     }
 
-    _updateDesktopShortcutItem() {
+    // The desktop folder can be on a network, so the menu does not wait for it.
+    async _updateDesktopShortcutItem() {
         if (!this._app || !this._desktopShortcutItem)
             return;
 
-        const appInfo = this._app.get_app_info();
-        const {exists} = this._desktopTarget.getDesktopShortcutInfo(appInfo);
-
-        this._desktopShortcutItem.label.text = exists ? _('Delete Desktop Shortcut')
-            : _('Create Desktop Shortcut');
         this._desktopShortcutItem.visible = this._desktopTarget.hasDesktop;
+        if (!this._desktopTarget.hasDesktop)
+            return;
+
+        const query = this._desktopTarget.hasDesktopShortcut(this._app.get_app_info());
+        this._desktopQuery = query;
+        const isOnDesktop = await query;
+        // A newer query has started, or the menu is destroyed.
+        if (this._desktopQuery !== query)
+            return;
+
+        this._isOnDesktop = isOnDesktop;
+        this._desktopShortcutItem.label.text = isOnDesktop ? _('Delete Desktop Shortcut')
+            : _('Create Desktop Shortcut');
     }
 
     // Add Unpin entry for pinned custom shortcuts and folders.
@@ -413,17 +436,14 @@ export const AppContextMenu = class ArcMenuAppContextMenu extends AppMenu {
         this.removeAll();
 
         this._openFolderLocationItem = this._createMenuItem(_('Open Folder Location'), 0, () => {
-            const file = Gio.File.new_for_path(path);
+            const file = Gio.File.parse_name(path);
             const context = global.create_app_launch_context(Clutter.get_current_event().get_time(), -1);
-            new Promise((resolve, reject) => {
-                Gio.AppInfo.launch_default_for_uri_async(file.get_uri(), context, null, (o, res) => {
-                    try {
-                        Gio.AppInfo.launch_default_for_uri_finish(res);
-                        resolve();
-                    } catch (e) {
-                        reject(e);
-                    }
-                });
+            Gio.AppInfo.launch_default_for_uri_async(file.get_uri(), context, null, (o, res) => {
+                try {
+                    Gio.AppInfo.launch_default_for_uri_finish(res);
+                } catch (e) {
+                    Main.notifyError(_('Failed to open “%s”').format(getFileName(file)), e.message);
+                }
             });
             this.closeMenus();
         });
@@ -484,6 +504,9 @@ export const AppContextMenu = class ArcMenuAppContextMenu extends AppMenu {
 
     close(animate) {
         super.close(animate);
+        if (this.sourceActor.isDestroyed)
+            return;
+
         this.sourceActor.remove_style_pseudo_class('active');
         this.sourceActor.sync_hover();
     }

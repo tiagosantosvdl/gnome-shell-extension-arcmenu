@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 /*
  * Credits: This file leverages the work from GNOME Shell search.js file
  * (https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/master/js/ui/search.js)
@@ -30,6 +31,8 @@ const HAS_SPINNER = ShellVersion >= 48;
 const SEARCH_SPINNER_SIZE = 48;
 const SEARCH_PROVIDERS_SCHEMA = 'org.gnome.desktop.search-providers';
 const FILE_PROVIDERS = ['org.gnome.Nautilus.desktop', 'arcmenu.recent-files', 'nemo.desktop'];
+// How long Enter waits for a provider listed above the results shown (ms).
+const ACTIVATE_TIMEOUT = 500;
 
 class ListSearchResult extends ApplicationMenuItem {
     static {
@@ -143,7 +146,7 @@ class SearchResultsBase extends St.BoxLayout {
     }
 
     _onDestroy() {
-        this._cancellable.cancel();
+        this._cancellable?.cancel();
         this._cancellable = null;
 
         for (const resultId in this._resultDisplays) {
@@ -177,7 +180,7 @@ class SearchResultsBase extends St.BoxLayout {
     _setMoreCount(_count) {
     }
 
-    async _ensureResultActors(results) {
+    async _ensureResultActors(results, cancellable) {
         const metasNeeded = results.filter(
             resultId => this._resultDisplays[resultId] === undefined
         );
@@ -185,15 +188,12 @@ class SearchResultsBase extends St.BoxLayout {
         if (metasNeeded.length === 0)
             return;
 
-        this._cancellable.cancel();
-        const cancellable = new Gio.Cancellable();
-        this._cancellable = cancellable;
-
         const metas = await this.provider.getResultMetas(metasNeeded, cancellable);
 
         if (cancellable.is_cancelled()) {
             if (metas.length > 0)
                 throw new Error(`Search provider ${this.provider.id} returned results after the request was canceled`);
+            return;
         }
 
         if (metas.length !== metasNeeded.length)
@@ -210,6 +210,12 @@ class SearchResultsBase extends St.BoxLayout {
     }
 
     async updateSearch(providerResults, terms) {
+        // A newer update, clear() or destroy cancels this one. The reply to a
+        // slow provider's older request must not replace newer results.
+        this._cancellable.cancel();
+        const cancellable = new Gio.Cancellable();
+        this._cancellable = cancellable;
+
         this._terms = terms;
         if (providerResults.length === 0) {
             this._clearResultDisplay();
@@ -223,7 +229,9 @@ class SearchResultsBase extends St.BoxLayout {
             const moreCount = Math.max(providerResults.length - results.length, 0);
 
             try {
-                await this._ensureResultActors(results);
+                await this._ensureResultActors(results, cancellable);
+                if (cancellable.is_cancelled())
+                    return;
 
                 // To avoid CSS transitions causing flickering when
                 // the first search result stays the same, we hide the
@@ -235,6 +243,8 @@ class SearchResultsBase extends St.BoxLayout {
                 this._setMoreCount(this.provider.canLaunchSearch ? moreCount : 0);
                 this.show();
             } catch (e) {
+                if (cancellable.is_cancelled())
+                    return;
                 this._clearResultDisplay();
                 console.log(e);
             }
@@ -520,6 +530,10 @@ export class SearchResults extends St.BoxLayout {
 
         this._searchTimeoutId = null;
         this._cancellable = new Gio.Cancellable();
+        // Providers of the current search that have not shown results yet.
+        this._searchingProviders = new Set();
+        this._activatePending = false;
+        this._activateTimeoutId = 0;
 
         const appSystem = Shell.AppSystem.get_default();
         appSystem.connectObject('installed-changed', this._reloadRemoteProviders.bind(this), this);
@@ -548,6 +562,7 @@ export class SearchResults extends St.BoxLayout {
         Shell.AppSystem.get_default().disconnectObject(this);
 
         this._clearSearchTimeout();
+        this._cancelPendingActivation();
 
         this._terms = [];
         this._results = {};
@@ -609,7 +624,8 @@ export class SearchResults extends St.BoxLayout {
 
     _unregisterProvider(provider) {
         const index = this._providers.indexOf(provider);
-        this._providers.splice(index, 1);
+        if (index !== -1)
+            this._providers.splice(index, 1);
 
         if (provider[this._displayId]) {
             provider[this._displayId].destroy();
@@ -629,6 +645,7 @@ export class SearchResults extends St.BoxLayout {
 
         const terms = this._terms;
         const cancellable = this._cancellable;
+        this._searchingProviders.add(provider);
         let results = [];
 
         try {
@@ -645,7 +662,7 @@ export class SearchResults extends St.BoxLayout {
             return;
 
         this._results[provider.id] = results;
-        await this._updateResults(provider, terms, results);
+        await this._updateResults(provider, terms, results, cancellable);
     }
 
     _reset() {
@@ -655,12 +672,15 @@ export class SearchResults extends St.BoxLayout {
         this._clearSearchTimeout();
         this._defaultResult = null;
         this._startingSearch = false;
+        this._cancelPendingActivation();
+        this._searchingProviders.clear();
 
         this._updateSearchProgress();
     }
 
     _doSearch() {
         this._startingSearch = false;
+        this._searchingProviders.clear();
 
         const previousResults = this._results;
         this._results = {};
@@ -694,6 +714,8 @@ export class SearchResults extends St.BoxLayout {
             return;
 
         this._startingSearch = true;
+        // Enter pressed for the previous text does not carry over.
+        this._cancelPendingActivation();
 
         this.recentFilesManager.cancelCurrentQueries();
 
@@ -802,16 +824,86 @@ export class SearchResults extends St.BoxLayout {
         }
     }
 
-    async _updateResults(provider, terms, results) {
+    async _updateResults(provider, terms, results, cancellable) {
         const display = provider[this._displayId];
         try {
             await display.updateSearch(results, terms);
         } finally {
-            provider.searchInProgress = false;
+            // A newer search, or destroying the menu layout, cancels this one.
+            if (!cancellable.is_cancelled()) {
+                provider.searchInProgress = false;
+                this._searchingProviders.delete(provider);
 
-            this._maybeSetInitialSelection();
-            this._updateSearchProgress();
+                this._maybeSetInitialSelection();
+                this._updateSearchProgress();
+                this._maybeActivatePending();
+            }
         }
+    }
+
+    /**
+     * Activates the top result for the current text, as Enter in the search
+     * entry does. A search still queued runs first, and activation waits for
+     * the providers that could still put a result above the others, for at
+     * most ACTIVATE_TIMEOUT ms; then the top result shown is activated.
+     *
+     * @returns {boolean} whether a result was activated or will be
+     */
+    activateDefault() {
+        if (this._searchTimeoutId)
+            this._doSearch();
+
+        this._activatePending = true;
+        this._maybeActivatePending();
+        if (this._activatePending && !this._activateTimeoutId) {
+            this._activateTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ACTIVATE_TIMEOUT, () => {
+                this._activateTimeoutId = 0;
+                this._maybeActivatePending(true);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        return this._activatePending || this._activatedDefault;
+    }
+
+    _cancelPendingActivation() {
+        this._activatePending = false;
+        if (this._activateTimeoutId) {
+            GLib.source_remove(this._activateTimeoutId);
+            this._activateTimeoutId = 0;
+        }
+    }
+
+    // After the wait, providers still searching are passed over: their
+    // displays may still show results for earlier text.
+    _maybeActivatePending(waitOver = false) {
+        this._activatedDefault = false;
+        if (!this._activatePending)
+            return;
+
+        // The menu was closed, or a category replaced the results.
+        if (!this.mapped || this._terms.length === 0) {
+            this._cancelPendingActivation();
+            return;
+        }
+
+        for (const provider of this._providers) {
+            if (this._searchingProviders.has(provider)) {
+                if (waitOver)
+                    continue;
+                return;
+            }
+
+            const display = provider[this._displayId];
+            const firstResult = display?.visible ? display.getFirstResult() : null;
+            if (firstResult) {
+                this._cancelPendingActivation();
+                this._activatedDefault = true;
+                firstResult.activate();
+                return;
+            }
+        }
+
+        this._cancelPendingActivation();
     }
 
     highlightDefault(highlight) {

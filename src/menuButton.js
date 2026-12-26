@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-10-10 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
 import GLib from 'gi://GLib';
@@ -110,7 +111,7 @@ class MenuButtonWidget extends St.BoxLayout {
 
 export const MenuButton = GObject.registerClass(
 class ArcMenuMenuButton extends PanelMenu.Button {
-    _init(monitor, panelInfo) {
+    _init(panelInfo) {
         super._init(0.5, null, true);
 
         this.set({
@@ -122,7 +123,6 @@ class ArcMenuMenuButton extends PanelMenu.Button {
         // Link search providers to this menu
         this.searchProviderDisplayId = `ArcMenu_${panelInfo.index}`;
 
-        this._monitor = monitor;
         this._panel = panelInfo.panel;
         this._panelBox = panelInfo.panelBox;
         this._panelParent = panelInfo.panelParent;
@@ -164,8 +164,11 @@ class ArcMenuMenuButton extends PanelMenu.Button {
         this.add_child(this.menuButtonWidget);
     }
 
+    // GNOME Shell replaces its monitor objects when the monitor layout
+    // changes, so look up the panel's monitor each time. Main.panel has no
+    // monitor property; it is on the primary monitor.
     get monitor() {
-        return this._monitor;
+        return this._panelParent?.monitor ?? Main.layoutManager.primaryMonitor;
     }
 
     get isOpen() {
@@ -253,6 +256,10 @@ class ArcMenuMenuButton extends PanelMenu.Button {
     }
 
     setMenuPositionAlignment() {
+        // This replaces the arrow side and alignment of a forced menu location,
+        // forceMenuLocation() has to set them again.
+        this._forcedSideApplied = false;
+
         const layout = ArcMenuManager.settings.get_string('menu-layout');
         const arrowAlignment = 1 - (ArcMenuManager.settings.get_int('menu-position-alignment') / 100);
         const panelPosition = ArcMenuManager.settings.get_enum('position-in-panel');
@@ -372,7 +379,8 @@ class ArcMenuMenuButton extends PanelMenu.Button {
         if (menuLocation === Constants.MenuLocation.OFF)
             return;
 
-        const workArea = Main.layoutManager.getWorkAreaForMonitor(this._monitor.index);
+        const {monitor} = this;
+        const workArea = Main.layoutManager.getWorkAreaForMonitor(monitor.index);
         const menuHeight = ArcMenuManager.settings.get_int('menu-height');
 
         // Offset width and height of DtP when intellihide is enabled.
@@ -382,8 +390,8 @@ class ArcMenuMenuButton extends PanelMenu.Button {
         const xRight = workArea.x + workArea.width - 1 - dtpWidth;
         const yTop = workArea.y + dtpHeight;
         const yBottom = workArea.y + workArea.height - 1 - dtpHeight;
-        const xCentered = Math.round(this._monitor.x + (this._monitor.width / 2));
-        const yCentered = Math.round(this._monitor.y + (this._monitor.height / 2) - (menuHeight / 2));
+        const xCentered = Math.round(monitor.x + (monitor.width / 2));
+        const yCentered = Math.round(monitor.y + (monitor.height / 2) - (menuHeight / 2));
         let x, y;
         let side = St.Side.TOP;
 
@@ -434,8 +442,10 @@ class ArcMenuMenuButton extends PanelMenu.Button {
             break;
         }
 
-        if (menuLocationChanged)
+        if (menuLocationChanged || !this._forcedSideApplied) {
             this.updateArrowSide(side, false);
+            this._forcedSideApplied = true;
+        }
 
         this._dummyWidget.set_position(Math.round(x), Math.round(y));
     }
@@ -496,6 +506,9 @@ class ArcMenuMenuButton extends PanelMenu.Button {
             return;
         }
 
+        if (!this._menuLayout)
+            return;
+
         if (!this.arcMenu.isOpen) {
             this._menuLayout.updateLocation?.();
             this._menuLayout.updateStyle?.();
@@ -535,14 +548,26 @@ class ArcMenuMenuButton extends PanelMenu.Button {
             GLib.source_remove(this._tooltipShowingID);
             this._tooltipShowingID = null;
         }
+        this._tooltipSource = null;
+    }
+
+    // An item being destroyed must not get a tooltip later.
+    cancelTooltip(sourceActor) {
+        if (this._tooltipSource === sourceActor)
+            this.clearTooltipShowingId();
     }
 
     showTooltip(sourceActor, location, titleLabel, description, displayType) {
         this.clearTooltipShowingId();
+        if (!this._tooltip?.enabled)
+            return;
+
+        this._tooltipSource = sourceActor;
         this._tooltipShowingID = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 750, () => {
+            this._tooltipShowingID = null;
+            this._tooltipSource = null;
             this._tooltip.setTooltipData(sourceActor, location, titleLabel, description, displayType);
             this._tooltip.show();
-            this._tooltipShowingID = null;
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -552,7 +577,6 @@ class ArcMenuMenuButton extends PanelMenu.Button {
     }
 
     _onDestroy() {
-        this._stopTrackingMouse();
         Main.layoutManager.disconnectObject(this);
         this.clearTooltipShowingId();
 
@@ -572,6 +596,10 @@ class ArcMenuMenuButton extends PanelMenu.Button {
         this.arcMenu = null;
         this.arcMenuContextMenu?.destroy();
         this.arcMenuContextMenu = null;
+        // Destroying an open menu closes it, and closing can start tracking
+        // the pointer to hide the panel. The panel outlives this button, so
+        // give back what the menu held now instead of when the pointer leaves.
+        this._finishTrackingMouse();
         this._dummyWidget.destroy();
         this._dummyWidget = null;
 
@@ -582,7 +610,9 @@ class ArcMenuMenuButton extends PanelMenu.Button {
         this.menuButtonWidget.destroy();
         this.menuButtonWidget = null;
 
-        this._panel.statusArea['ArcMenu'] = null;
+        // A button that never got into the panel must not clear another owner's entry.
+        if (this._panel.statusArea['ArcMenu'] === this)
+            this._panel.statusArea['ArcMenu'] = null;
         this._panel = null;
         this._panelBox = null;
         this._panelParent = null;
@@ -613,11 +643,15 @@ class ArcMenuMenuButton extends PanelMenu.Button {
         this._menuLayout?.loadPinnedApps();
     }
 
+    // Called when the menu opens. Application changes that arrived since the
+    // menu was built are applied now; a rebuild also shows the default view.
     setDefaultMenuView() {
         if (!this._menuLayout)
             return;
 
-        if (!this._menuLayout.reloadQueued)
+        if (this._menuLayout.reloadQueued)
+            this._menuLayout.reloadApplications();
+        else
             this._menuLayout.setDefaultMenuView();
     }
 
@@ -641,7 +675,8 @@ class ArcMenuMenuButton extends PanelMenu.Button {
                 this.hideTooltip(true);
             }
 
-            if (this.arcMenu.isOpen || this.arcMenuContextMenu.isOpen)
+            // Either menu may already be gone while the button is destroyed.
+            if (this.arcMenu?.isOpen || this.arcMenuContextMenu?.isOpen)
                 return;
 
             this.menuButtonWidget.removeStylePseudoClass('active');
@@ -656,7 +691,7 @@ class ArcMenuMenuButton extends PanelMenu.Button {
                 this._panelNeedsHiding = false;
                 // Hide panel if monitor inFullscreen, else show it
                 const hidePanel = () => {
-                    this._panelBox.visible = !(global.window_group.visible && this._monitor?.inFullscreen);
+                    this._panelBox.visible = !(global.window_group.visible && this.monitor?.inFullscreen);
                 };
                 this._maybeHidePanel(hidePanel);
             }
@@ -710,15 +745,16 @@ class ArcMenuMenuButton extends PanelMenu.Button {
     }
 
     _startTrackingMouse(callback) {
+        // Each closed menu may leave its own panel state to restore.
+        this._panelCallbacks ??= [];
+        this._panelCallbacks.push(callback);
         if (this._cursorTrackerId)
             return;
 
         const onPointerWatch = (x, y) => {
             const panelChildHasGrab = this._panelChildHasGrab();
-            if (!this._panelHasMousePointer(x, y) && !panelChildHasGrab) {
-                callback();
-                this._stopTrackingMouse();
-            }
+            if (!this._panelHasMousePointer(x, y) && !panelChildHasGrab)
+                this._finishTrackingMouse();
         };
 
         if (ShellVersion >= 51) {
@@ -734,7 +770,14 @@ class ArcMenuMenuButton extends PanelMenu.Button {
         }
     }
 
+    _finishTrackingMouse() {
+        const callbacks = this._panelCallbacks ?? [];
+        this._stopTrackingMouse();
+        callbacks.forEach(callback => callback());
+    }
+
     _stopTrackingMouse() {
+        this._panelCallbacks = [];
         if (!this._cursorTrackerId)
             return;
 

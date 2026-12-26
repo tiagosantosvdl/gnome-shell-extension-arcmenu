@@ -1,9 +1,12 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import Gio from 'gi://Gio';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+import {getFileName, getFilePath} from '../fileNames.js';
 
 /**
  * @param {char} mimeType The MIME type of the resource
@@ -23,7 +26,8 @@ export const RecentFilesSearchProvider = class {
         this.canLaunchSearch = true;
         this.recentFilesManager = recentFilesManager;
 
-        this._recentFiles = [];
+        // The files of the last finished search, by URI.
+        this._recentFiles = new Map();
 
         this.appInfo = {
             get_description: () => _('Recent Files'),
@@ -36,13 +40,15 @@ export const RecentFilesSearchProvider = class {
     getResultMetas(fileUris) {
         const metas = fileUris.map(fileUri => {
             const rf = this._getRecentFile(fileUri);
-            const file = Gio.File.new_for_uri(rf.get_uri());
-            return rf ? {
+            if (!rf)
+                return undefined;
+            const parent = rf.get_parent();
+            return {
                 id: fileUri,
-                name: rf.get_basename(),
-                description: file.get_parent()?.get_path(), // can be null
+                name: getFileName(rf),
+                description: parent && getFilePath(parent), // can be null
                 createIcon: size => createIcon(this.recentFilesManager.getMimeType(fileUri), size),
-            } : undefined;
+            };
         }).filter(m => m?.name !== undefined && m?.name !== null);
 
         return new Promise(resolve => resolve(metas));
@@ -52,24 +58,42 @@ export const RecentFilesSearchProvider = class {
         return results.slice(0, maxNumber);
     }
 
-    async getInitialResultSet(terms, _cancellable) {
+    async getInitialResultSet(terms, cancellable) {
         this.recentFilesManager.cancelCurrentQueries();
-        this._recentFiles = [];
-        const recentFiles = this.recentFilesManager.getRecentFiles();
 
-        await Promise.all(recentFiles.map(async file => {
+        const recentFiles = await this.recentFilesManager.getRecentFiles();
+        // A newer search has started, or the search has ended.
+        if (!recentFiles || cancellable?.is_cancelled())
+            return [];
+
+        // Match the names first and query only the matches: querying every
+        // recent file on each key press reaches network locations too.
+        const lowerTerms = terms.map(term => term.toLowerCase());
+        const uris = recentFiles.filter(uri => {
+            const fileName = getFileName(Gio.File.new_for_uri(uri))?.toLowerCase();
+            return lowerTerms.some(term => fileName?.includes(term));
+        });
+
+        const files = await Promise.all(uris.map(async uri => {
             try {
-                const result = await this.recentFilesManager.queryInfoAsync(file);
-                const recentFile = result.recentFile;
-
-                if (recentFile)
-                    this._recentFiles.push(recentFile);
+                const result = await this.recentFilesManager.queryInfoAsync(uri);
+                return result.recentFile ?? null;
             } catch (e) {
                 console.warn(e);
+                return null;
             }
         }));
 
-        return this._getFilteredFileUris(terms, this._recentFiles);
+        // A newer search has started; its results must stay.
+        if (cancellable?.is_cancelled())
+            return [];
+
+        this._recentFiles = new Map();
+        for (const file of files) {
+            if (file)
+                this._recentFiles.set(file.get_uri(), file);
+        }
+        return [...this._recentFiles.keys()];
     }
 
     getSubsearchResultSet(previousResults, terms, cancellable) {
@@ -81,16 +105,12 @@ export const RecentFilesSearchProvider = class {
         if (recentFile) {
             const context = global.create_app_launch_context(0, -1);
 
-            new Promise((resolve, reject) => {
-                Gio.AppInfo.launch_default_for_uri_async(recentFile.get_uri(), context, null, (o, res) => {
-                    try {
-                        Gio.AppInfo.launch_default_for_uri_finish(res);
-                        resolve();
-                    } catch (e) {
-                        Main.notifyError(_('Failed to open “%s”').format(recentFile.get_basename()), e.message);
-                        reject(e);
-                    }
-                });
+            Gio.AppInfo.launch_default_for_uri_async(recentFile.get_uri(), context, null, (o, res) => {
+                try {
+                    Gio.AppInfo.launch_default_for_uri_finish(res);
+                } catch (e) {
+                    Main.notifyError(_('Failed to open “%s”').format(getFileName(recentFile)), e.message);
+                }
             });
         }
     }
@@ -108,17 +128,7 @@ export const RecentFilesSearchProvider = class {
         });
     }
 
-    _getFilteredFileUris(terms, recentFiles) {
-        terms = terms.map(term => term.toLowerCase());
-        recentFiles = recentFiles.filter(rf => {
-            const fileName = rf.get_basename()?.toLowerCase();
-            return terms.some(term => fileName?.includes(term));
-        });
-
-        return recentFiles.map(rf => rf.get_uri());
-    }
-
     _getRecentFile(fileUri) {
-        return this._recentFiles.find(rf => rf.get_uri() === fileUri);
+        return this._recentFiles.get(fileUri);
     }
 };

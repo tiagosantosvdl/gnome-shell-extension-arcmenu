@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -11,6 +12,7 @@ import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 
 import {ArcMenuManager} from '../arcmenuManager.js';
 import * as Constants from '../constants.js';
+import {getFileName, getFilePath} from '../fileNames.js';
 import * as MW from '../menuWidgets.js';
 import * as PlaceDisplay from '../placeDisplay.js';
 import {RecentFilesManager} from '../recentFilesManager.js';
@@ -82,6 +84,7 @@ export class BaseMenuLayout extends St.BoxLayout {
             y_align: Clutter.ActorAlign.FILL,
         });
         this._delegate = this;
+        this._transientItems = new Set();
 
         this._menuButton = menuButton;
         this.contextMenuManager = menuButton.contextMenuManager;
@@ -101,7 +104,6 @@ export class BaseMenuLayout extends St.BoxLayout {
         this.hasPinnedApps = false;
         this.activeCategoryType = -1;
         this._disableFadeEffect = !ArcMenuManager.settings.get_boolean('scrollview-fade-effect');
-        this.iconTheme = new St.IconTheme();
         this.appSys = Shell.AppSystem.get_default();
         this._tree = new GMenu.Tree({menu_basename: 'applications.menu'});
 
@@ -132,9 +134,13 @@ export class BaseMenuLayout extends St.BoxLayout {
         ArcMenuManager.settings.connectObject('changed::search-hidden', () => this._onSearchHiddenChanged(), this);
     }
 
+    get iconTheme() {
+        return Utils.getIconTheme();
+    }
+
     _connectAppChangedEvents() {
         this._tree.connectObject('changed', () => this._reloadApplications(), this);
-        ArcMenuManager.settings.connectObject('changed::recently-installed-apps', () => this._reloadApplications(), this);
+        ArcMenuManager.settings.connectObject('changed::recently-installed-apps', () => this._syncNewAppIndicators(), this);
         AppFavorites.getAppFavorites().connectObject('changed', () => {
             if (this.categoryDirectories) {
                 const categoryMenuItem = this.categoryDirectories.get(Constants.CategoryType.FAVORITES);
@@ -165,6 +171,11 @@ export class BaseMenuLayout extends St.BoxLayout {
             this.arcMenu.toggle();
     }
 
+    /**
+     * Resets the menu. What is in the applications box stays: the layout displays its default view
+     * next, and that keeps the parts it shows as well. A default view that displays nothing in the
+     * applications box has to clear it.
+     */
     setDefaultMenuView() {
         this.searchEntry.clearWithoutSearchChangeEvent();
         if (this._shouldHideSearchEntry())
@@ -174,7 +185,7 @@ export class BaseMenuLayout extends St.BoxLayout {
         // Search results have been cleared, set category box active if needed.
         this._setCategoriesBoxInactive(false);
 
-        this._clearActorsFromBox();
+        this._clearActorsFromBox(null, this.applicationsBox.get_children());
         this.resetScrollBarPosition();
     }
 
@@ -242,30 +253,15 @@ export class BaseMenuLayout extends St.BoxLayout {
         });
     }
 
-    _disconnectMenuClosed() {
-        if (this._onMenuClosedID) {
-            this.arcMenu.disconnect(this._onMenuClosedID);
-            this._onMenuClosedID = null;
-        }
+    // The installed applications changed. The menu shows them only when it
+    // opens, so the rebuild waits for the next open (MenuButton's
+    // setDefaultMenuView()); changes until then share one rebuild.
+    _reloadApplications() {
+        this.reloadQueued = true;
     }
 
-    _reloadApplications() {
-        // Only reload applications if the menu is closed.
-        if (this.arcMenu.isOpen) {
-            this.reloadQueued = true;
-
-            if (this._onMenuClosedID)
-                return;
-
-            this._onMenuClosedID = this.arcMenu.connect('menu-closed', () => {
-                this._reloadApplications('menu-closed');
-                this.reloadQueued = false;
-                this._disconnectMenuClosed();
-            });
-
-            return;
-        }
-
+    reloadApplications() {
+        this.reloadQueued = false;
         this.searchResults?.setTerms([]);
 
         this._destroyMenuItems();
@@ -286,16 +282,7 @@ export class BaseMenuLayout extends St.BoxLayout {
     }
 
     _createSortedAppsList() {
-        const appList = [];
-        this.applicationsMap.forEach((value, key, _map) => {
-            appList.push(key);
-        });
-        appList.sort((a, b) => {
-            const nameA = Utils.getAppDisplayName(a);
-            const nameB = Utils.getAppDisplayName(b);
-            return nameA.localeCompare(nameB);
-        });
-        return appList;
+        return Utils.sortByAppDisplayName([...this.applicationsMap.keys()]);
     }
 
     loadCategories(displayType = Constants.DisplayType.LIST) {
@@ -356,7 +343,7 @@ export class BaseMenuLayout extends St.BoxLayout {
     }
 
     _loadCategory(categoryMenuItem, dir) {
-        const showNewApps = ArcMenuManager.settings.get_boolean('show-recently-installed-apps');
+        const showNewApps = Utils.getSettingValue('show-recently-installed-apps');
         const iter = dir.iter();
         let nextType;
         while ((nextType = iter.next()) !== GMenu.TreeItemType.INVALID) {
@@ -398,7 +385,7 @@ export class BaseMenuLayout extends St.BoxLayout {
                 if (subdir.get_is_nodisplay())
                     continue;
 
-                const showSubMenus = ArcMenuManager.settings.get_boolean('show-category-sub-menus');
+                const showSubMenus = Utils.getSettingValue('show-category-sub-menus');
                 if (showSubMenus) {
                     // Only go one layer deep for sub menus
                     if (categoryMenuItem instanceof MW.SubCategoryMenuItem) {
@@ -416,16 +403,30 @@ export class BaseMenuLayout extends St.BoxLayout {
                 }
             }
         }
-        if (categoryMenuItem instanceof MW.SubCategoryMenuItem) {
+        if (categoryMenuItem instanceof MW.SubCategoryMenuItem)
             categoryMenuItem.populateMenu();
-        } else {
-            categoryMenuItem.appList.sort((a, b) => {
-                const nameA = Utils.getAppDisplayName(a);
-                const nameB = Utils.getAppDisplayName(b);
-                return nameA.localeCompare(nameB);
-            });
-        }
+        else
+            Utils.sortByAppDisplayName(categoryMenuItem.appList);
         categoryMenuItem.visible = categoryMenuItem.appList.length > 0;
+    }
+
+    // 'recently-installed-apps' changed: an application was installed, or a
+    // badge was hovered in this or another layout.
+    _syncNewAppIndicators() {
+        if (!this.applicationsMap)
+            return;
+
+        const showNewApps = Utils.getSettingValue('show-recently-installed-apps');
+        const recentApps = new Set(showNewApps ? Utils.getSettingValue('recently-installed-apps') : []);
+        for (const item of this.applicationsMap.values()) {
+            const appItems = item instanceof MW.SubCategoryMenuItem ? item.appList : [item];
+            for (const appItem of appItems) {
+                // An item built without a badge gets one from a rebuild.
+                if (appItem.updateNewAppIndicator?.(recentApps) === false)
+                    this.reloadQueued = true;
+            }
+        }
+        this.setNewAppIndicator();
     }
 
     setNewAppIndicator() {
@@ -450,29 +451,40 @@ export class BaseMenuLayout extends St.BoxLayout {
         if (!categoriesBox)
             categoriesBox = this.applicationsBox;
 
-        this._clearActorsFromBox(categoriesBox);
+        // Some layouts show a category at another place.
+        const categoryMenuItems = [...this.categoryDirectories.values()].filter(item => {
+            const parent = item.get_parent();
+            return !parent || parent === categoriesBox;
+        });
 
-        this.activeMenuItem = null;
-        let hasExtraCategory = false;
-        let separatorAdded = false;
+        this._setCategoryItems(categoriesBox, categoryMenuItems);
+        this.activeMenuItem = categoryMenuItems[0] ?? null;
+    }
 
-        for (const categoryMenuItem of this.categoryDirectories.values()) {
-            if (categoryMenuItem.get_parent())
-                continue;
+    // Shows these categories in the box, with a separator after the extra categories.
+    _setCategoryItems(box, categoryMenuItems) {
+        let separatorIndex = -1;
+        const firstExtraCategory = categoryMenuItems.findIndex(item => item.isExtraCategory());
+        if (firstExtraCategory !== -1) {
+            separatorIndex = categoryMenuItems.findIndex((item, index) =>
+                index > firstExtraCategory && !item.isExtraCategory());
+        }
 
-            const isExtraCategory = categoryMenuItem.isExtraCategory();
+        const wanted = [...categoryMenuItems];
+        if (separatorIndex !== -1)
+            wanted.splice(separatorIndex, 0, null);
 
-            if (!hasExtraCategory) {
-                hasExtraCategory = isExtraCategory;
-            } else if (!isExtraCategory && !separatorAdded) {
-                categoriesBox.add_child(new MW.ArcMenuSeparator(this, Constants.SeparatorStyle.MEDIUM,
-                    Constants.SeparatorAlignment.HORIZONTAL));
-                separatorAdded = true;
-            }
+        const shown = box.get_children();
+        const isUnchanged = shown.length === wanted.length && shown.every((actor, index) =>
+            wanted[index] ? actor === wanted[index] : actor instanceof MW.ArcMenuSeparator);
 
-            categoriesBox.add_child(categoryMenuItem);
-            if (!this.activeMenuItem)
-                this.activeMenuItem = categoryMenuItem;
+        this._clearActorsFromBox(box, isUnchanged ? shown : []);
+        if (isUnchanged)
+            return;
+
+        for (const item of wanted) {
+            box.add_child(item ?? this._trackTransientItem(new MW.ArcMenuSeparator(this,
+                Constants.SeparatorStyle.MEDIUM, Constants.SeparatorAlignment.HORIZONTAL)));
         }
     }
 
@@ -500,8 +512,14 @@ export class BaseMenuLayout extends St.BoxLayout {
         this._clearActorsFromBox(box);
         this.activeMenuItem = null;
 
-        const recentFiles = this.recentFilesManager.getRecentFiles();
+        this.recentFilesManager.getRecentFiles().then(recentFiles => {
+            // Without a list another view has replaced this one meanwhile.
+            if (recentFiles)
+                this._addRecentFiles(box, recentFiles);
+        }).catch(error => console.warn(error));
+    }
 
+    _addRecentFiles(box, recentFiles) {
         let showMoreItem;
         if (recentFiles.length > MAX_RECENT_FILES) {
             // Display MAX_RECENT_FILES amount of most recent items.
@@ -512,9 +530,13 @@ export class BaseMenuLayout extends St.BoxLayout {
             showMoreItem = new MW.PlaceMenuItem(this, placeInfo, Constants.DisplayType.LIST, isContainedInCategory);
             showMoreItem.forceTitle(_('More Recent Files...'));
             box.add_child(showMoreItem);
+            this._trackTransientItem(showMoreItem);
         }
 
-        for (const fileUri of recentFiles) {
+        // The queries finish in any order; keep the items in recent-first order.
+        const items = [];
+        let firstItem = null;
+        recentFiles.forEach((fileUri, index) => {
             this.recentFilesManager.queryInfoAsync(fileUri).then(result => {
                 const {recentFile} = result;
                 const {error} = result;
@@ -522,34 +544,39 @@ export class BaseMenuLayout extends St.BoxLayout {
                 if (error)
                     return;
 
-                const filePath = recentFile.get_path();
-                const name = recentFile.get_basename();
-                const mimeType = this.recentFilesManager.getMimeType(fileUri);
-                const icon = mimeType ? Gio.content_type_get_symbolic_icon(mimeType)?.to_string() : null;
-                const isContainedInCategory = true;
-
-                const placeMenuItem = this.createMenuItem({name, icon, 'id': filePath},
-                    Constants.DisplayType.LIST, isContainedInCategory);
-                if (!(placeMenuItem instanceof MW.PlaceMenuItem))
+                // Only files with a local path can be listed; the query has
+                // already shown that the file exists.
+                if (!getFilePath(recentFile))
                     return;
+
+                const name = getFileName(recentFile);
+                const isContainedInCategory = true;
+                const placeInfo = new PlaceDisplay.PlaceInfo('special', recentFile, name);
+                const placeMenuItem = new MW.PlaceMenuItem(this, placeInfo, Constants.DisplayType.LIST,
+                    isContainedInCategory);
                 placeMenuItem.setAsRecentFile(recentFile, () => {
-                    try {
-                        this.recentFilesManager.removeItem(placeMenuItem.fileUri);
-                    } catch (err) {
-                        console.warn(err);
-                    }
+                    items[index] = null;
+                    this.recentFilesManager.removeItem(placeMenuItem.fileUri);
                     box.remove_child(placeMenuItem);
                     box.queue_relayout();
                 });
-                if (showMoreItem)
-                    box.insert_child_below(placeMenuItem, showMoreItem);
+
+                items[index] = placeMenuItem;
+                const nextItem = items.find((item, i) => i > index && item);
+                const sibling = nextItem ?? showMoreItem;
+                if (sibling)
+                    box.insert_child_below(placeMenuItem, sibling);
                 else
                     box.add_child(placeMenuItem);
+                this._trackTransientItem(placeMenuItem);
 
-                if (!this.activeMenuItem)
-                    this.activeMenuItem = placeMenuItem;
+                // Keyboard navigation starts at the most recent file shown.
+                if (!this.activeMenuItem || this.activeMenuItem === firstItem) {
+                    firstItem = items.find(Boolean);
+                    this.activeMenuItem = firstItem;
+                }
             }).catch(error => console.warn(error));
-        }
+        });
     }
 
     _displayPlaces() {
@@ -620,7 +647,7 @@ export class BaseMenuLayout extends St.BoxLayout {
         case Constants.ShortcutCommands.RUN_COMMAND:
             return new MW.ShortcutMenuItem(this, itemData, displayType, isContainedInCategory);
         default: {
-            const placeInfo = this._getPlaceInfo(id, name);
+            const placeInfo = this._getPlaceInfo(id, name, icon);
             if (placeInfo)
                 return new MW.PlaceMenuItem(this, placeInfo, displayType, isContainedInCategory);
             else
@@ -629,7 +656,7 @@ export class BaseMenuLayout extends St.BoxLayout {
         }
     }
 
-    _getPlaceInfo(shortcutCommand, shortcutName) {
+    _getPlaceInfo(shortcutCommand, shortcutName, shortcutIcon) {
         let path;
         switch (shortcutCommand) {
         case Constants.ShortcutCommands.DOCUMENTS:
@@ -656,16 +683,14 @@ export class BaseMenuLayout extends St.BoxLayout {
             return new PlaceDisplay.PlaceInfo('special', Gio.File.new_for_uri('recent:///'));
         case Constants.ShortcutCommands.COMPUTER:
             return new PlaceDisplay.RootInfo();
-        default: {
-            if (!shortcutCommand)
+        default:
+            // An application that isn't installed is no place: ShortcutMenuItem hides it.
+            if (!shortcutCommand || (shortcutCommand.endsWith('.desktop') && !shortcutCommand.startsWith('/')))
                 return null;
 
-            const file = Gio.File.new_for_path(shortcutCommand);
-            if (file.query_exists(null))
-                return new PlaceDisplay.PlaceInfo('special', file, _(shortcutName));
-            else
-                return null;
-        }
+            // Without a title the folder's own name is shown: gettext returns
+            // the catalogue's header for an empty text.
+            return new PlaceDisplay.PathInfo(shortcutCommand, shortcutName ? _(shortcutName) : null, shortcutIcon);
         }
         if (!path)
             return null;
@@ -725,9 +750,9 @@ export class BaseMenuLayout extends St.BoxLayout {
 
         pinnedAppsMenuItem.connectObject('pinned-apps-changed', (_self, newPinnedAppsList) => {
             this.pinnedAppsArray = newPinnedAppsList;
-            const array = [];
-            for (let j = 0; j < newPinnedAppsList.length; j++)
-                array.push(newPinnedAppsList[j].pinnedAppData);
+            const saved = ArcMenuManager.settings.get_value('pinned-apps').deepUnpack();
+            const shown = newPinnedAppsList.map(item => item.pinnedAppData);
+            const array = Utils.mergePinnedApps(saved, shown);
 
             ArcMenuManager.settings.set_value('pinned-apps', new GLib.Variant('aa{ss}', array));
         }, this);
@@ -750,8 +775,15 @@ export class BaseMenuLayout extends St.BoxLayout {
                 item.updateData(pinnedAppData);
             } else {
                 item = this._createPinnedAppItem(pinnedAppData);
-                if (item.shouldShow)
-                    this.pinnedAppsMap.set(id, item);
+                // A folder whose settings cannot be read gives no item.
+                if (!item)
+                    return;
+                // An app that is not installed is not shown; nothing may keep its item.
+                if (!item.shouldShow) {
+                    item.destroy();
+                    return;
+                }
+                this.pinnedAppsMap.set(id, item);
             }
             if (item.shouldShow && !this.pinnedAppsArray.includes(item))
                 this.pinnedAppsArray.push(item);
@@ -798,11 +830,18 @@ export class BaseMenuLayout extends St.BoxLayout {
         });
     }
 
-    displayPinnedApps() {
+    /**
+     * @param {Clutter.Actor[]} [belowGrid] what the layout displays below the pinned applications:
+     * these actors stay in place while the same view is displayed again
+     */
+    displayPinnedApps(belowGrid = []) {
         this.activeCategoryType = Constants.CategoryType.PINNED_APPS;
-        this._clearActorsFromBox(this.applicationsBox);
+        const isShown = this.applicationsBox.contains(this._pinnedAppsGrid);
+        this._clearActorsFromBox(this.applicationsBox, isShown ? [this._pinnedAppsGrid, ...belowGrid] : []);
 
-        this.applicationsBox.add_child(this._pinnedAppsGrid);
+        if (!isShown)
+            this.applicationsBox.add_child(this._pinnedAppsGrid);
+        this._pinnedAppsGrid.skipEasing();
         this._setGridColumns(this._pinnedAppsGrid);
         const firstItem = this._pinnedAppsGrid.getItemAt(0);
         this.activeMenuItem = firstItem;
@@ -877,7 +916,14 @@ export class BaseMenuLayout extends St.BoxLayout {
         }
     }
 
-    _clearActorsFromBox(box) {
+    /**
+     * Empties a box before something else is displayed in it.
+     *
+     * @param {Clutter.Actor} [box] the applications box by default
+     * @param {Clutter.Actor[]} [keepActors] stay in the box, because the next view shows them too:
+     * an actor that is removed and added again is styled and allocated again, with all it holds
+     */
+    _clearActorsFromBox(box, keepActors = []) {
         this._bucketJumpListDialog?.close();
         this.blockHoverState = true;
         this.recentFilesManager?.cancelCurrentQueries();
@@ -892,23 +938,49 @@ export class BaseMenuLayout extends St.BoxLayout {
         for (let i = 0; i < actors.length; i++) {
             const actor = actors[i];
             actor.remove_all_transitions();
-            box.remove_child(actor);
+            if (!keepActors.includes(actor))
+                box.remove_child(actor);
+        }
+        this._destroyDetachedTransientItems();
+    }
+
+    /**
+     * Registers an item made for one display of a view: a header, a recent
+     * file, a frequent app. Register it once it has a parent. When clearing
+     * a view leaves it without one, nothing shows or keeps it, and it is
+     * destroyed; otherwise its settings handlers would keep it alive.
+     *
+     * @param {Clutter.Actor} item the item
+     * @returns {Clutter.Actor} the item
+     */
+    _trackTransientItem(item) {
+        this._transientItems.add(item);
+        item.connect('destroy', () => {
+            this._transientItems?.delete(item);
+            // Keyboard navigation must not start from a destroyed item.
+            if (this._activeMenuItem === item)
+                this._activeMenuItem = null;
+        });
+        return item;
+    }
+
+    _destroyDetachedTransientItems() {
+        for (const item of [...this._transientItems]) {
+            if (!item.get_parent())
+                item.destroy();
         }
     }
 
     displayCategoryAppList(appList, category) {
-        this._clearActorsFromBox();
+        this._clearActorsFromBox(null, [this.applicationsGrid]);
         this._displayAppList(appList, category, this.applicationsGrid);
     }
 
     _displayAppList(apps, category, grid) {
         this.activeCategoryType = category;
-        if (grid.removeAllItems)
-            grid.removeAllItems();
-        else
-            grid.remove_all_children();
-
-        this.activeMenuItem = null;
+        // The shortcuts are below the pinned apps, whose first item stays the active one.
+        if (grid === this.applicationsGrid)
+            this.activeMenuItem = null;
         let currentCharacter;
 
         const groupAllAppsListView = ArcMenuManager.settings.get_boolean('group-apps-alphabetically-list-layouts');
@@ -919,11 +991,10 @@ export class BaseMenuLayout extends St.BoxLayout {
         const groupAllAppsAlphabetically = ((groupAllAppsListView && isList) || (groupAllAppsGridView && isGrid)) &&
             category === Constants.CategoryType.ALL_PROGRAMS;
 
-        if (groupAllAppsAlphabetically)
-            this._bucketJumpListDialog.clearAll();
-
         this._setGridColumns(grid);
 
+        // The items, and the character of each header between them
+        const entries = [];
         for (let i = 0; i < apps.length; i++) {
             const app = apps[i];
             let item;
@@ -940,38 +1011,65 @@ export class BaseMenuLayout extends St.BoxLayout {
                 }
             }
 
-            const parent = item.get_parent();
-            if (parent)
-                parent.remove_child(item);
-
             if (groupAllAppsAlphabetically) {
                 const appName = Utils.getAppDisplayName(app);
                 const firstCharUpper = appName.charAt(0).toUpperCase();
                 if (currentCharacter !== firstCharUpper) {
                     currentCharacter = firstCharUpper;
-
-                    const label = this._createLabelWithSeparator(currentCharacter);
-                    label.enableClickGesture();
-                    this._bucketJumpListDialog.addBucketChar(currentCharacter, label);
-                    grid.appendItem(label);
+                    entries.push(currentCharacter);
                 }
             }
 
-            grid.appendItem(item);
+            entries.push(item);
 
             if (!this.activeMenuItem && grid === this.applicationsGrid)
                 this.activeMenuItem = item;
         }
 
-        if (groupAllAppsAlphabetically)
+        const headers = this._setGridEntries(grid, entries);
+        if (groupAllAppsAlphabetically && headers) {
+            this._bucketJumpListDialog.clearAll();
+            for (const header of headers) {
+                header.enableClickGesture();
+                this._bucketJumpListDialog.addBucketChar(header.headerCharacter, header);
+            }
             this._bucketJumpListDialog.populateMenu();
+        }
 
         if (this.applicationsBox && grid === this.applicationsGrid && !this.applicationsBox.contains(this.applicationsGrid))
             this.applicationsBox.add_child(this.applicationsGrid);
     }
 
+    /**
+     * Shows these entries in the grid. When it shows the same already, everything stays in place.
+     *
+     * @param {IconGrid} grid
+     * @param {(Clutter.Actor | string)[]} entries menu items, and the character of each header
+     * @returns {Clutter.Actor[] | null} the headers made, or null when the grid keeps the ones it has
+     */
+    _setGridEntries(grid, entries) {
+        const shown = grid.getItems();
+        const isUnchanged = shown.length === entries.length && entries.every((entry, index) =>
+            entry === (typeof entry === 'string' ? shown[index].headerCharacter : shown[index]));
+
+        const headers = [];
+        const items = isUnchanged ? shown : entries.map(entry => {
+            if (typeof entry !== 'string')
+                return entry;
+
+            const header = this._createLabelWithSeparator(entry);
+            header.headerCharacter = entry;
+            headers.push(header);
+            return header;
+        });
+
+        grid.setItems(items);
+        this._destroyDetachedTransientItems();
+        return isUnchanged ? null : headers;
+    }
+
     displayAllApps() {
-        this._clearActorsFromBox();
+        this._clearActorsFromBox(null, [this.applicationsGrid]);
         this._displayAppList(this._sortedAppsList, Constants.CategoryType.ALL_PROGRAMS, this.applicationsGrid);
     }
 
@@ -1011,6 +1109,10 @@ export class BaseMenuLayout extends St.BoxLayout {
             if (!this.applicationsBox.contains(this.searchResults)) {
                 this._clearActorsFromBox();
                 this.applicationsBox.add_child(this.searchResults);
+
+                // Without a result, the arrow keys would start at an item that is no longer displayed.
+                if (this.activeMenuItem && !this.contains(this.activeMenuItem))
+                    this.activeMenuItem = null;
             }
 
             if (this._shouldHideSearchEntry())
@@ -1084,7 +1186,10 @@ export class BaseMenuLayout extends St.BoxLayout {
 
     _onDestroy() {
         ArcMenuManager.settings.disconnectObject(this);
-        this._disconnectMenuClosed();
+
+        for (const item of [...this._transientItems])
+            item.destroy();
+        this._transientItems = null;
 
         this._bucketJumpListDialog?.destroy();
         this._bucketJumpListDialog = null;
@@ -1154,7 +1259,6 @@ export class BaseMenuLayout extends St.BoxLayout {
         this.contextMenuManager = null;
         this.subMenuManager = null;
         this.arcMenu = null;
-        this.iconTheme = null;
         this.appSys = null;
         this.activeCategoryItem = null;
         this.activeMenuItem = null;
@@ -1197,10 +1301,11 @@ export class BaseMenuLayout extends St.BoxLayout {
         return Utils.createPanActionScrollView(this._menuButton, params);
     }
 
+    // Every caller adds the header to a view at once, so it is transient.
     _createLabelWithSeparator(headerLabel) {
         const separator = new MW.ArcMenuSeparator(this, Constants.SeparatorStyle.HEADER_LABEL,
             Constants.SeparatorAlignment.HORIZONTAL, headerLabel);
-        return separator;
+        return this._trackTransientItem(separator);
     }
 
     createLabelRow(title) {

@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Gdk from 'gi://Gdk';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
@@ -6,19 +7,19 @@ import GLib from 'gi://GLib';
 import * as Constants from '../constants.js';
 
 /**
+ * Reset settings to their defaults and show those in the widgets.
+ *
+ * Updating a widget runs its handler, which stores the default as a value of the user: a default changed later
+ * would no longer reach them. The second reset removes those values.
  *
  * @param {Gio.Settings} settings The extensions GioSettings
- * @param {string} settingName the setting name to reset
- * @param {Adw.ComboRow} comboRow the comboRow to reset
+ * @param {string[]} settingNames the names of the settings to reset
+ * @param {Function} updateWidgets shows the current values of these settings in the widgets
  */
-export function resetSetting(settings, settingName, comboRow = null) {
-    settings.reset(settingName);
-
-    // can't bind setting enums properly, so manually set the ComboRow to default
-    if (comboRow) {
-        const value = settings.get_enum(settingName);
-        comboRow.selected = value;
-    }
+export function resetSettings(settings, settingNames, updateWidgets) {
+    settingNames.forEach(name => settings.reset(name));
+    updateWidgets();
+    settingNames.forEach(name => settings.reset(name));
 }
 
 /**
@@ -94,6 +95,81 @@ export function setVisibleRows(rows, layoutId) {
     default:
         break;
     }
+}
+
+// The values of a menu theme, in the order they are stored in, under their names in an exported file
+const ThemeValueNames = ['Name', 'Menu_Background_Color', 'Menu_Foreground_Color', 'Menu_Border_Color',
+    'Menu_Border_Width', 'Menu_Border_Radius', 'Menu_Font_Size', 'Menu_Separator_Color',
+    'Item_Hover_Background_Color', 'Item_Hover_Foreground_Color',
+    'Item_Active_Background_Color', 'Item_Active_Foreground_Color'];
+
+/**
+ * @param {Gio.Settings} settings
+ * @returns {string[][]} the stored menu themes, without those that miss a value
+ */
+export function getMenuThemes(settings) {
+    return settings.get_value('menu-themes').deep_unpack().filter(theme => theme.length >= ThemeValueNames.length);
+}
+
+/**
+ * @param {string[][]} menuThemes
+ * @returns {string} the content of an exported file
+ */
+export function menuThemesToJSON(menuThemes) {
+    const themes = menuThemes.map(theme => Object.fromEntries(ThemeValueNames.map((name, i) => [name, theme[i]])));
+    return JSON.stringify(themes, null, 2);
+}
+
+/**
+ * @param {string} json the content of an exported file
+ * @returns {{menuThemes: string[][], skipped: number}} its themes, and how many were left out for missing a value
+ */
+export function menuThemesFromJSON(json) {
+    const themes = JSON.parse(json).map(theme => ThemeValueNames.map(name => theme?.[name]));
+    const menuThemes = themes
+        .filter(values => values.every(value => ['string', 'number'].includes(typeof value)))
+        .map(values => values.map(String));
+    return {menuThemes, skipped: themes.length - menuThemes.length};
+}
+
+/**
+ * @param {string} id the id of a menu entry
+ * @returns {boolean} whether choosing the entry runs the id as a command
+ */
+function isCommand(id) {
+    // A command can end in .desktop too, behind a space or a slash.
+    const isApplication = /^[^\s/]+\.desktop$/.test(id);
+    const isShortcut = Object.values(Constants.ShortcutCommands).includes(id);
+    const isFolder = GLib.uuid_string_is_valid(id) ||
+        (id.startsWith('/') && GLib.file_test(id, GLib.FileTest.IS_DIR));
+    return !isApplication && !isShortcut && !isFolder;
+}
+
+/**
+ * Finds what a file of saved settings would run. It is read as `dconf load` reads it, and throws for a file that
+ * `dconf load` refuses.
+ *
+ * @param {Uint8Array} contents the content of the file
+ * @returns {{name: string, command: string}[]} its menu entries that run a command
+ */
+export function getCommandsInSettings(contents) {
+    const keyFile = new GLib.KeyFile();
+    keyFile.load_from_bytes(new GLib.Bytes(contents), GLib.KeyFileFlags.NONE);
+
+    const commands = [];
+    for (const group of keyFile.get_groups()[0]) {
+        for (const key of keyFile.get_keys(group)[0]) {
+            const value = GLib.Variant.parse(null, keyFile.get_value(group, key), null, null);
+            // Every list of menu entries has this type, in the settings of pinned folders too.
+            if (value.get_type_string() !== 'aa{ss}')
+                continue;
+            for (const {name, id} of value.deepUnpack()) {
+                if (id && isCommand(id))
+                    commands.push({name: name ?? '', command: id});
+            }
+        }
+    }
+    return commands;
 }
 
 /**

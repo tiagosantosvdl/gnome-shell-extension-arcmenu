@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
 import Shell from 'gi://Shell';
@@ -215,7 +216,8 @@ export class Layout extends BaseMenuLayout {
         const pinnedApps = ArcMenuManager.settings.get_value('pinned-apps').deepUnpack();
         const pinnedAppsIds = pinnedApps.map(item => item.id);
 
-        for (let i = 0; i < mostUsed.length; i++) {
+        const maxItems = 8;
+        for (let i = 0; this.frequentAppsList.length < maxItems && i < mostUsed.length; i++) {
             if (!mostUsed[i])
                 continue;
 
@@ -225,10 +227,6 @@ export class Layout extends BaseMenuLayout {
                 this.frequentAppsList.push(item);
             }
         }
-
-        const MaxItems = 8;
-        if (this.frequentAppsList.length > MaxItems)
-            this.frequentAppsList.splice(MaxItems);
     }
 
     setDefaultMenuView() {
@@ -237,8 +235,8 @@ export class Layout extends BaseMenuLayout {
         this.displayPinnedApps();
     }
 
-    _clearActorsFromBox(box) {
-        super._clearActorsFromBox(box);
+    _clearActorsFromBox(box, keepActors) {
+        super._clearActorsFromBox(box, keepActors);
     }
 
     displayAllApps() {
@@ -290,14 +288,14 @@ export class Layout extends BaseMenuLayout {
         this.allAppsButton.visible = true;
 
         this.loadFrequentApps();
-        super.displayPinnedApps();
+        const showFrequentApps = this.frequentAppsList.length > 0 &&
+            ArcMenuManager.settings.get_boolean('eleven-show-frequent-apps');
+        super.displayPinnedApps(showFrequentApps ? [this.frequentAppsHeader, this.shortcutsBox] : []);
 
-        if (this.frequentAppsList.length > 0 && ArcMenuManager.settings.get_boolean('eleven-show-frequent-apps')) {
+        if (showFrequentApps) {
             this._displayAppList(this.frequentAppsList, Constants.CategoryType.HOME_SCREEN, this.shortcutsGrid);
             if (!this.applicationsBox.contains(this.shortcutsBox))
                 this.applicationsBox.add_child(this.shortcutsBox);
-        } else if (this.applicationsBox.contains(this.shortcutsBox)) {
-            this.applicationsBox.remove_child(this.shortcutsBox);
         }
     }
 

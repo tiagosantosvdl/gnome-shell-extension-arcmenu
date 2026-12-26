@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
@@ -62,22 +63,17 @@ class ArcMenuMenuButtonPage extends Adw.PreferencesPage {
         const menuButtonAppearanceRow = new Adw.ComboRow({
             title: _('Display Style'),
             model: menuButtonAppearances,
-            selected: Gtk.INVALID_LIST_POSITION,
+            selected: this._settings.get_enum('menu-button-appearance'),
         });
+        const showAppearanceRows = () => {
+            const appearance = menuButtonAppearanceRow.selected;
+            const isVisible = appearance !== Constants.MenuButtonAppearance.NONE;
+            menuButtonOffsetRow.visible = isVisible;
+            menuButtonPaddingRow.visible = isVisible;
+            menuButtonCustomTextBoxRow.visible = isVisible && appearance !== Constants.MenuButtonAppearance.ICON;
+        };
         menuButtonAppearanceRow.connect('notify::selected', widget => {
-            if (widget.selected === Constants.MenuButtonAppearance.NONE) {
-                menuButtonOffsetRow.hide();
-                menuButtonPaddingRow.hide();
-                menuButtonCustomTextBoxRow.hide();
-            } else if (widget.selected === Constants.MenuButtonAppearance.ICON) {
-                menuButtonPaddingRow.show();
-                menuButtonCustomTextBoxRow.hide();
-                menuButtonOffsetRow.show();
-            } else {
-                menuButtonPaddingRow.show();
-                menuButtonOffsetRow.show();
-                menuButtonCustomTextBoxRow.show();
-            }
+            showAppearanceRows();
             this._settings.set_enum('menu-button-appearance', widget.selected);
         });
 
@@ -140,7 +136,6 @@ class ArcMenuMenuButtonPage extends Adw.PreferencesPage {
         const menuButtonCustomTextBoxRow = new Adw.ActionRow({
             title: _('Text'),
             activatable_widget: menuButtonCustomTextEntry,
-            visible: false,
         });
         menuButtonCustomTextBoxRow.add_suffix(menuButtonCustomTextEntry);
 
@@ -197,7 +192,7 @@ class ArcMenuMenuButtonPage extends Adw.PreferencesPage {
         menuButtonIconSizeRow.add_suffix(menuButtonIconSizeScale);
         menuButtonIconFrame.add(menuButtonIconSizeRow);
 
-        menuButtonAppearanceRow.selected = this._settings.get_enum('menu-button-appearance');
+        showAppearanceRows();
 
         this.add(menuButtonIconFrame);
 
@@ -280,33 +275,33 @@ class ArcMenuMenuButtonPage extends Adw.PreferencesPage {
         const buttonBorderColorRow = this._createButtonColorRow(_('Border Color'), 'menu-button-border-color');
         stylingGroup.add(buttonBorderColorRow);
 
+        const stylingRows = [buttonFGColorRow, buttonBGColorRow, buttonHoverBGColorRow, buttonHoverFGColorRow,
+            buttonActiveBGColorRow, buttonActiveFGColorRow, buttonBorderRadiusRow, buttonBorderWidthRow,
+            buttonBorderColorRow];
+
         this.restoreDefaults = () => {
-            menuButtonAppearanceRow.selected = 0;
-            menuButtonCustomTextEntry.set_text('Apps');
-            paddingScale.set_value(-1);
-            menuButtonIconSizeScale.set_value(20);
-            offsetScale.set_value(0);
-
-            buttonFGColorRow.restoreDefaults();
-            buttonHoverBGColorRow.restoreDefaults();
-            buttonHoverFGColorRow.restoreDefaults();
-            buttonActiveBGColorRow.restoreDefaults();
-            buttonActiveFGColorRow.restoreDefaults();
-            buttonBorderRadiusRow.restoreDefaults();
-            buttonBorderWidthRow.restoreDefaults();
-            buttonBorderColorRow.restoreDefaults();
-
-            this._settings.reset('menu-button-icon');
-            this._settings.reset('menu-button-position-offset');
-            this._settings.reset('menu-button-fg-color');
-            this._settings.reset('menu-button-bg-color');
-            this._settings.reset('menu-button-hover-bg-color');
-            this._settings.reset('menu-button-hover-fg-color');
-            this._settings.reset('menu-button-active-bg-color');
-            this._settings.reset('menu-button-active-fg-color');
-            this._settings.reset('menu-button-border-radius');
-            this._settings.reset('menu-button-border-width');
-            this._settings.reset('menu-button-border-color');
+            SettingsUtils.resetSettings(this._settings, [
+                'menu-button-appearance',
+                'menu-button-text',
+                'menu-button-padding',
+                'menu-button-position-offset',
+                'menu-button-icon',
+                'menu-button-icon-size',
+                'menu-button-left-click-action',
+                'menu-button-right-click-action',
+                'menu-button-middle-click-action',
+                ...stylingRows.map(row => row.settingName),
+            ], () => {
+                menuButtonAppearanceRow.selected = this._settings.get_enum('menu-button-appearance');
+                menuButtonCustomTextEntry.set_text(this._settings.get_string('menu-button-text'));
+                paddingScale.set_value(this._settings.get_int('menu-button-padding'));
+                offsetScale.set_value(this._settings.get_int('menu-button-position-offset'));
+                menuButtonIconSizeScale.set_value(this._settings.get_int('menu-button-icon-size'));
+                leftClickRow.selected = this._settings.get_enum('menu-button-left-click-action');
+                rightClickRow.selected = this._settings.get_enum('menu-button-right-click-action');
+                middleClickRow.selected = this._settings.get_enum('menu-button-middle-click-action');
+                stylingRows.forEach(row => row.showSetting());
+            });
         };
     }
 
@@ -315,6 +310,7 @@ class ArcMenuMenuButtonPage extends Adw.PreferencesPage {
 
         const enabledSwitch = new Gtk.Switch({
             valign: Gtk.Align.CENTER,
+            active: enabled,
         });
         enabledSwitch.connect('notify::active', widget => {
             const [oldEnabled_, oldValue] = this._settings.get_value(setting).deep_unpack();
@@ -355,12 +351,11 @@ class ArcMenuMenuButtonPage extends Adw.PreferencesPage {
         }));
         spinRow.add_suffix(spinButton);
 
-        enabledSwitch.set_active(enabled);
-
-        spinRow.restoreDefaults = () => {
-            const [defaultEnabled, defaultValue] = this._settings.get_default_value(setting).deep_unpack();
-            enabledSwitch.set_active(defaultEnabled);
-            spinButton.value = defaultValue;
+        spinRow.settingName = setting;
+        spinRow.showSetting = () => {
+            const [currentEnabled, currentValue] = this._settings.get_value(setting).deep_unpack();
+            enabledSwitch.set_active(currentEnabled);
+            spinButton.value = currentValue;
         };
         return spinRow;
     }
@@ -370,6 +365,7 @@ class ArcMenuMenuButtonPage extends Adw.PreferencesPage {
 
         const enabledSwitch = new Gtk.Switch({
             valign: Gtk.Align.CENTER,
+            active: enabled,
         });
         enabledSwitch.connect('notify::active', widget => {
             const [oldEnabled_, oldColor] = this._settings.get_value(setting).deep_unpack();
@@ -404,12 +400,11 @@ class ArcMenuMenuButtonPage extends Adw.PreferencesPage {
         }));
         colorRow.add_suffix(colorButton);
 
-        enabledSwitch.set_active(enabled);
-
-        colorRow.restoreDefaults = () => {
-            const [defaultEnabled, defaultColor] = this._settings.get_default_value(setting).deep_unpack();
-            enabledSwitch.set_active(defaultEnabled);
-            colorButton.rgba = SettingsUtils.parseRGBA(defaultColor);
+        colorRow.settingName = setting;
+        colorRow.showSetting = () => {
+            const [currentEnabled, currentColor] = this._settings.get_value(setting).deep_unpack();
+            enabledSwitch.set_active(currentEnabled);
+            colorButton.rgba = SettingsUtils.parseRGBA(currentColor);
         };
         return colorRow;
     }

@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-10-10 (see NOTICE).
 import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import Gio from 'gi://Gio';
@@ -8,33 +9,58 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {ArcMenuManager} from './arcmenuManager.js';
 import * as Constants from './constants.js';
-import {Keybinder} from './keybinder.js';
+import {Keybinder, TOGGLE_MODES} from './keybinder.js';
 import {MenuButton} from './menuButton.js';
 import {StandaloneRunner} from './standaloneRunner.js';
 import * as Utils from './utils.js';
 
+/**
+ * Other programs can call for a menu at any time. Over a dialog the menu would
+ * take the keyboard, and a password typed for that dialog would be searched for.
+ * The menu of a dialog's password entry has the mode of any open menu, so the
+ * dialogs are checked too.
+ *
+ * @returns {boolean} whether other programs may open and close the menus now
+ */
+function acceptsExternalToggle() {
+    return (Main.actionMode & TOGGLE_MODES) !== 0 &&
+        !Main.layoutManager.modalDialogGroup.get_children().some(dialog => dialog.visible);
+}
+
 export const MenuController = class {
-    constructor(monitor, panelInfo) {
-        this._monitor = monitor;
+    constructor(panelInfo) {
         this.panelInfo = panelInfo;
         this.panel = panelInfo.panel;
         this.isFirstPanel = panelInfo.isFirstPanel;
         this._debouncer = new Utils.Debouncer();
+        this._recreateRunner = false;
+    }
+
+    initialize() {
+        this._menuButton = new MenuButton(this.panelInfo);
+
+        this._setButtonAppearance();
+        this._setButtonText();
+        this._setButtonIcon();
+        this._setButtonIconSize();
+        this._setButtonIconPadding();
+        this._configureActivitiesButton();
+        this.enableButton();
 
         // Allow other extensions and DBus command to open/close ArcMenu and Standalone Runner
         if (!global.toggleArcMenu && this.isFirstPanel) {
-            global.toggleArcMenu = () => this._toggleArcMenu();
-            this._service = new Utils.DBusService();
-            this._service.ToggleArcMenu = () => {
-                this._toggleArcMenu();
+            this._toggleArcMenuHandler = () => {
+                if (acceptsExternalToggle())
+                    this._toggleArcMenu();
             };
+            global.toggleArcMenu = this._toggleArcMenuHandler;
+            this._service = new Utils.DBusService();
+            this._service.ToggleArcMenu = this._toggleArcMenuHandler;
             this._service.ToggleStandaloneRunner = () => {
-                if (this._runnerMenu)
+                if (this._runnerMenu && acceptsExternalToggle())
                     this._toggleRunnerMenu();
             };
         }
-
-        this._menuButton = new MenuButton(monitor, panelInfo);
 
         if (this.isFirstPanel) {
             this._keybinder = new Keybinder(ArcMenuManager.settings);
@@ -45,21 +71,17 @@ export const MenuController = class {
             this._initRecentAppsTracker();
             this._inputSourceManagerOverride();
         }
-
-        this._setButtonAppearance();
-        this._setButtonText();
-        this._setButtonIcon();
-        this._setButtonIconSize();
-        this._setButtonIconPadding();
-        this._configureActivitiesButton();
     }
 
     get menuButton() {
         return this._menuButton;
     }
 
+    // GNOME Shell replaces its monitor objects when the monitor layout
+    // changes, so look up the panel's monitor each time. Main.panel has no
+    // monitor property; it is on the primary monitor.
     get monitor() {
-        return this._monitor;
+        return this.panelInfo?.panelParent.monitor ?? Main.layoutManager.primaryMonitor;
     }
 
     _inputSourceManagerOverride() {
@@ -157,16 +179,27 @@ export const MenuController = class {
     }
 
     _recreateMenuLayout() {
+        this._recreateRunner = true;
+        this._scheduleMenuLayout();
+    }
+
+    // A layout change and another setting can change within one delay. The
+    // first panel builds the menu of every panel once for both.
+    _scheduleMenuLayout() {
         if (!this.isFirstPanel)
             return;
 
         this._debouncer.debounce('createMenuLayout', () => {
+            const recreateRunner = this._recreateRunner;
+            this._recreateRunner = false;
+
             const {menuControllers} = ArcMenuManager;
             for (let i = 0; i < menuControllers.length; i++) {
                 const {menuButton} = menuControllers[i];
                 menuButton.createMenuLayout();
             }
-            if (this._runnerMenu)
+            // The standalone runner has no layout to choose
+            if (recreateRunner && this._runnerMenu)
                 this._runnerMenu.createMenuLayout();
         });
     }
@@ -181,15 +214,18 @@ export const MenuController = class {
     }
 
     _setRecentlyInstalledApps() {
+        const oldAppList = new Set(this._appList);
+        const appList = this._listAllApps();
+        // Keep the list current while the option is off, or turning it on would
+        // mark every app installed in the meantime as new.
+        this._appList = appList;
+
         const showNewApps = ArcMenuManager.settings.get_boolean('show-recently-installed-apps');
         if (!showNewApps)
             return;
 
-        const appList = this._listAllApps();
-
         // Filter to find if a new application has been installed
-        const newAppsList = appList.filter(app => !this._appList.includes(app));
-        this._appList = appList;
+        const newAppsList = appList.filter(app => !oldAppList.has(app));
 
         if (newAppsList.length) {
             // A new app has been installed, Save it in settings
@@ -218,14 +254,12 @@ export const MenuController = class {
     }
 
     _changeMenuLayout() {
-        this._debouncer.debounce('createMenuLayout', () => {
-            this._menuButton.createMenuLayout();
-        });
+        this._scheduleMenuLayout();
     }
 
     _setRunnerMenuActive(sender, enabled) {
         if (enabled && !this._runnerMenu) {
-            this._runnerMenu = new StandaloneRunner(this._monitor);
+            this._runnerMenu = new StandaloneRunner(this.monitor);
         } else if (!enabled && this._runnerMenu) {
             this._runnerMenu.destroy();
             this._runnerMenu = null;
@@ -259,7 +293,7 @@ export const MenuController = class {
         for (let i = 0; i < menuControllers.length; i++) {
             const {menuButton: mcMenuButton, monitor: mcMonitor} = menuControllers[i];
 
-            if (monitor === mcMonitor) {
+            if (monitor?.index === mcMonitor?.index) {
                 menuButtonTarget = mcMenuButton;
             } else {
                 if (mcMenuButton.isOpen)
@@ -297,11 +331,17 @@ export const MenuController = class {
     }
 
     _setButtonPosition() {
-        if (this._isButtonEnabled()) {
-            this._removeMenuButtonFromPanel();
-            this._addMenuButtonToMainPanel();
-            this._setMenuPositionAlignment();
-        }
+        if (!this._isButtonEnabled())
+            return;
+
+        // Move the button within the panel. addToStatusArea() would connect
+        // two more handlers to it each time.
+        const [position, box] = this._getMenuPosition();
+        const boxes = {left: this.panel._leftBox, center: this.panel._centerBox, right: this.panel._rightBox};
+        const {container} = this._menuButton;
+        container.get_parent()?.remove_child(container);
+        boxes[box].insert_child_at_index(container, position);
+        this._setMenuPositionAlignment();
     }
 
     _setMenuPositionAlignment() {
@@ -397,9 +437,9 @@ export const MenuController = class {
         case Constants.MenuPosition.CENTER:
             return [offset, 'center'];
         case Constants.MenuPosition.RIGHT: {
-            // get number of childrens in rightBox (without arcmenu)
-            let nChildren = this.panel._rightBox.get_n_children();
-            nChildren -= this.panel.statusArea.ArcMenu !== undefined;
+            // Number of children in rightBox, without ArcMenu's button
+            const container = this._menuButton?.container;
+            const nChildren = this.panel._rightBox.get_children().filter(child => child !== container).length;
             // position where icon should go,
             // offset = 0, icon should be last
             // offset = 1, icon should be second last
@@ -440,7 +480,7 @@ export const MenuController = class {
     }
 
     _isButtonEnabled() {
-        return this.panel && this.panel.statusArea['ArcMenu'] !== null;
+        return this._menuButton && this.panel?.statusArea.ArcMenu === this._menuButton;
     }
 
     destroy() {
@@ -451,8 +491,9 @@ export const MenuController = class {
             this._service = null;
         }
 
-        if (global.toggleArcMenu)
+        if (this._toggleArcMenuHandler && global.toggleArcMenu === this._toggleArcMenuHandler)
             delete global.toggleArcMenu;
+        this._toggleArcMenuHandler = null;
 
         if (this._inputSourceManagerProto) {
             this._inputSourceManagerProto._getCurrentWindow = this._origGetCurrentWindow;
@@ -479,12 +520,15 @@ export const MenuController = class {
 
         ArcMenuManager.settings.disconnectObject(this);
 
-        if (this._isButtonEnabled())
+        if (this._isButtonEnabled()) {
             this._disableButton();
-        else
-            this._menuButton.destroy();
+        } else {
+            if (this.panel?.statusArea.activities)
+                this.panel.statusArea.activities.visible = true;
+            this._menuButton?.destroy();
+        }
 
-        if (this.isFirstPanel) {
+        if (this._keybinder) {
             this._keybinder.disconnectObject(this);
             this._keybinder.destroy();
             this._keybinder = null;

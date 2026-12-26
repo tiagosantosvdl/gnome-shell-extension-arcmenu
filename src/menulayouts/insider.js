@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-21 (see NOTICE).
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
@@ -258,23 +259,27 @@ export class Layout extends BaseMenuLayout {
         super.loadCategories();
     }
 
-    _clearActorsFromBox(box) {
-        super._clearActorsFromBox(box);
+    _clearActorsFromBox(box, keepActors) {
+        super._clearActorsFromBox(box, keepActors);
         this.activeCategoryType = Constants.CategoryType.HOME_SCREEN;
     }
 
     displayPinnedApps() {
-        this._clearActorsFromBox(this.pinnedAppsBox);
+        this._clearActorsFromBox(this.pinnedAppsBox, [this._pinnedAppsGrid]);
         this.activeCategoryType = Constants.CategoryType.PINNED_APPS;
 
         if (!this.pinnedAppsBox.contains(this._pinnedAppsGrid))
             this.pinnedAppsBox.add_child(this._pinnedAppsGrid);
 
         this._pinnedAppsGrid.setColumns(1);
+        this._pinnedAppsGrid.skipEasing();
     }
 
     _onDestroy() {
         super._onDestroy();
+        // The menu is in Main.uiGroup and is not destroyed with the layout.
+        this.pinnedAppsMenu?.destroy();
+        this.pinnedAppsMenu = null;
         this._dummyCursor.destroy();
         this._dummyCursor = null;
     }

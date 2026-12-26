@@ -1,3 +1,4 @@
+// Modified by Tiago Santos since 2026-12-22 (see NOTICE).
 import Adw from 'gi://Adw';
 import GObject from 'gi://GObject';
 import Gdk from 'gi://Gdk';
@@ -594,6 +595,17 @@ class ArcMenuHotkeyDialog extends Adw.Window {
         }
     }
 
+    /**
+     * A hotkey can be written in several ways: '<Super><Shift>a' and '<Shift><Super>A', '<Primary>' and '<Control>'.
+     *
+     * @param {string} hotkey an accelerator string
+     * @returns {string} the one way GTK writes this hotkey, or the string itself if it is not an accelerator of GTK
+     */
+    normalizeHotkey(hotkey) {
+        const [ok, keyval, mods] = Gtk.accelerator_parse(hotkey);
+        return ok && keyval ? Gtk.accelerator_name(keyval, mods) : hotkey;
+    }
+
     generateKeycomboMap(settings) {
         const map = {};
         for (const name of settings.list_keys()) {
@@ -601,9 +613,11 @@ class ArcMenuHotkeyDialog extends Adw.Window {
             if (value.get_type_string() !== 'as')
                 continue;
 
-            for (const combo of value.deep_unpack()) {
-                if (combo === '0|0')
+            for (const hotkey of value.deep_unpack()) {
+                if (hotkey === '0|0')
                     continue;
+
+                const combo = this.normalizeHotkey(hotkey);
                 if (map[combo])
                     map[combo].push(name);
                 else
@@ -615,43 +629,23 @@ class ArcMenuHotkeyDialog extends Adw.Window {
     }
 
     findConflicts(newHotkey) {
-        const schemas = this.getConflictSettings();
+        const combo = this.normalizeHotkey(newHotkey);
+        const name = ['New Hotkey'];
         let conflicts = null;
 
-        const newHotkeyMap = {};
-        newHotkeyMap[newHotkey] = ['New Hotkey'];
-
-        for (const settings of schemas) {
+        for (const settings of this.getConflictSettings()) {
             const against = this.generateKeycomboMap(settings);
-            for (const combo in newHotkeyMap) {
-                if (against[combo]) {
-                    conflicts = {
-                        conflict: against[combo],
-                        name: newHotkeyMap[combo],
-                    };
-                }
-            }
+            if (against[combo])
+                conflicts = {conflict: against[combo], name};
         }
 
-        const arcMenuHotkeys = {};
+        const isUsedIn = settingName => this._settings.get_strv(settingName)
+            .some(hotkey => this.normalizeHotkey(hotkey) === combo);
 
-        const runnerHotkey = this._settings.get_strv('runner-hotkey');
-        runnerHotkey.forEach(hotkey => {
-            arcMenuHotkeys[hotkey] = [_('Standlone Runner')];
-        });
-        const arcmenuHotkey = this._settings.get_strv('arcmenu-hotkey');
-        arcmenuHotkey.forEach(hotkey => {
-            arcMenuHotkeys[hotkey] = [_('ArcMenu')];
-        });
-
-        for (const combo in newHotkeyMap) {
-            if (arcMenuHotkeys[combo]) {
-                conflicts = {
-                    conflict: arcMenuHotkeys[combo],
-                    name: newHotkeyMap[combo],
-                };
-            }
-        }
+        if (isUsedIn('runner-hotkey'))
+            conflicts = {conflict: [_('Standlone Runner')], name};
+        if (isUsedIn('arcmenu-hotkey'))
+            conflicts = {conflict: [_('ArcMenu')], name};
 
         return conflicts;
     }
